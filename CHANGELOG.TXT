@@ -1,0 +1,384 @@
+NEWAX - CHANGE LOG
+==================
+
+Version 0.13 (beta)
+-------------------
+
+Resident part: smaller
+
+  - Resident size 1472 bytes (92 paragraphs) instead of 2005 bytes
+    (126 paragraphs), PSP included.
+  - The buffer of the mode information used by 4F02h took 255 bytes of
+    resident memory. It now overlaps the PSP from offset 5Ch (FCB and
+    command tail) and the bytes after the entry jump, which are only
+    needed during the installation, so it takes no memory of its own.
+    The buffer is 256 bytes long, the size that the BIOS writes (the
+    old one was one byte short).
+  - Data no longer stored: address of the NEWAX handler, mode number of
+    the call, pixels per line and maximum lines of the last 4F06h
+    call (they are computed when needed).
+  - What NEWAX keeps of the open mode (bank count, display start and
+    bytes per pixel: 7 bytes) lives in the reserved area of the mode
+    information buffer, next to the scan line, width and height that the
+    VBIOS returned there. The resident data are 10 bytes instead of 21.
+    A bank count different from zero tells that a mode handled by NEWAX
+    is open, so the flag bit for it is gone (4F05h does not need to test
+    it before calling the previous handler).
+  - The calls to the previous INT 10h handler share one routine (4F05h,
+    the one that applications call most often, makes the call in line),
+    the routines fall into one another, the jumps have their shortest
+    form and 386 instructions are used where they save bytes.
+  - The 4F06h and 4F07h arithmetic is the same for all the memory models
+    (bytes per pixel instead of one block of code for each depth).
+
+Resident part: faster
+(counts measured in an emulator: instructions executed in the TSR, and
+accesses to I/O ports (IN + OUT), version 0.12 -> 0.13; the VBIOS is not
+counted)
+
+  - Calls that NEWAX does not handle (text output, AH=0Fh, ...) reach the
+    previous handler after 3 comparisons instead of 9: 19 -> 7 instructions.
+  - 4F07h BL=00h: 120 -> 79 instructions and 16 -> 9 port accesses.
+    The CRTC registers are written with 16-bit OUT instructions (index in
+    AL, data in AH) instead of two 8-bit ones, and the pel panning needs
+    one IN and one OUT less (see the fixes). The same for BL=02h/80h/82h.
+  - 4F07h BL=01h: 24 -> 17 instructions.
+  - AH=00h: 50 -> 39 instructions and 7 -> 4 port accesses.
+  - 4F05h: 16 -> 9 instructions when the VBIOS succeeds, 16 -> 12 when
+    the failure is corrected. The call is handed to the previous handler
+    at once when it is not for window A, and the mode is only looked at
+    when the VBIOS fails.
+  - 4F01h: 45 -> 43 instructions.
+  - 4F02h clears the video pages of the mode instead of all the video
+    memory. The amount is the number of pages that 4F01h reports (at most
+    32, one with /1) times BytesPerScanLine * YResolution (bytes of each
+    plane in planar modes), cleared to the last byte of the last page, for
+    example 320 x 200 x 32 = 2048000 bytes for 320x200x8 with 32 pages.
+    640x480x8 clears 9830400 bytes instead of all the memory (16 MiB, or
+    256 MiB and more on the cards that need /M).
+  - 4F02h clears a linear mode through the bank window, without opening
+    the mode as banked, clearing and opening it again as linear: two mode
+    sets less, and no flicker. This needs a bank window that works with a
+    linear mode open, so the installer tests it (see below) and 4F02h keeps
+    the old sequence for the cards that fail the test.
+  - 4F02h: the 4F05h calls that NEWAX makes go straight to the previous
+    handler, and the 4F01h call goes straight to the 4F01h handler of NEWAX:
+    they no longer go through INT 10h and through the other handlers of
+    INT 10h.
+  - 4F02h: interrupts are enabled while the video memory is cleared. The
+    clear of a large memory kept them disabled for as long as it lasted,
+    losing timer ticks.
+
+Bug fixes: 4F06h
+
+  - BL=03h (get maximum) stored the maximum as the current scan line
+    length: a following BL=01h returned the maximum, and 4F07h computed
+    the start addresses with the wrong length. It no longer changes
+    anything.
+  - BL=01h in planar modes returned a number of lines four times too large
+    (the four planes were not counted, unlike in BL=00h).
+  - BL=03h in planar modes mixed bytes per plane and bytes of all the
+    planes, so BX, CX and DX did not agree with each other. The maximum is
+    now the longest length that BL=00h/02h accept, so setting the value
+    that BL=03h returned always works and returns the same values.
+  - The requested length was rounded down to a multiple of 8 pixels, so the
+    returned width could be smaller than the requested one. The VBE
+    specification asks for the next larger value that accommodates the
+    request: lengths are now rounded up (BL=03h rounds down). A request a
+    few pixels below the horizontal resolution is accepted when the
+    rounded value reaches it.
+  - Direct color modes with 24 bits per pixel were handled as 16 bits per
+    pixel. The real number of bytes per pixel (1, 2, 3, 4) is used.
+  - Packed modes below 8 bits per pixel and direct color modes above 32
+    bits per pixel are no longer handled by NEWAX (they were handled
+    as 8 and 16 bits per pixel).
+  - Division by zero when a mode reports a zero scan line length or a zero
+    vertical resolution: such modes are not handled by NEWAX.
+
+Bug fixes: 4F07h
+
+  - BL=04h returned CX=0. In the VBE 3.0 specification CX=0 means that the
+    scheduled flip has not occurred, so an application that waits for the
+    flip after BL=02h/82h waited forever. It returns CX=1.
+  - The horizontal pel panning was written to the attribute controller
+    with the Palette Address Source bit clear, which blanks the display
+    during the write, and then restored with an index write that left the
+    flip-flop in the data state. It is now written with the bit set and the
+    flip-flop is left in the index state.
+
+Bug fixes: 4F02h, 4F01h, 4F05h
+
+  - 4F02h with BX bit 11 (CRTC parameters in ES:DI): the mode was reopened
+    twice by NEWAX for linear modes, the first time with ES:DI pointing to
+    its own buffer and the second time to the video memory, instead of the
+    block of the application. The caller's ES:DI is passed in the cases
+    in which a linear mode is still reopened.
+  - 4F02h: the direction flag of the caller is no longer assumed clear while
+    copying the mode parameters.
+  - 4F01h: division by zero (INT 0) when BytesPerScanLine * YResolution
+    is zero. The page count is 0 in that case.
+  - 4F01h: the page count was computed for every mode, also for the text,
+    CGA and Hercules modes, where it counts text or CGA pages: a text
+    mode could report 31 pages (0 with /1) whatever the VBIOS said. Only
+    the graphics modes (memory model 3 and above) are corrected now; the
+    others are returned as the VBIOS made them.
+  - 4F05h: only Set Window A (BH=0, BL=0) is corrected. A Get Window
+    call (BH=1) that failed in the VBIOS was changed into a success.
+  - 4F05h in planar modes: the bank number was multiplied by 4 in 16 bits,
+    so banks from 4000h up wrapped around and were accepted. The limit
+    is now computed once, when the mode is opened.
+
+Installer and /S
+
+  - New test of the bank window with a linear mode open. The installer
+    opens the 640x480x8 mode as linear, sets the first byte of bank 1 to
+    00h and the first byte of bank 0 to FFh, and reads bank 1 again: 00h
+    means that the window moves, FFh that it does not (the content of the
+    video memory after a mode set is not known, so it is not used). Bank 0
+    is read again and must still hold FFh, which excludes a window that is
+    not mapped and reads as zero. Any other result, a refused bank or a
+    mode that does not open count as a window that does not work. The result is kept in one byte of the
+    resident data and is used by 4F02h; /S shows it ("Bank switching in
+    linear mode"). The test adds one mode set to the installation.
+  - The processor test left bits 12-15 of FLAGS (IOPL and NT) set after the
+    80286 check, and ran a redundant 8086 test with REP LODS. The flags are
+    restored and the test uses the shift and PUSH SP tests only.
+  - Another version of NEWAX in memory is detected: the answer to the
+    4F17h identification call contains the version (BX=0013h). Before, the
+    switches /1 /2 /P /V /M and /U of a different version (for example
+    0.13 with a resident 0.12) would have written in the wrong
+    bytes of the resident code. They now exit with "Another version of
+    NEWAX is installed". The installation refuses too.
+  - Detect_Supported_Nvidia wrote 01h to CRTC 3Bh: when the register
+    already contained 01h nothing changed and a supported card was
+    reported as incompatible. Bit 0 is now inverted.
+  - /M: the range check was made after the division by 64, so 262145 to
+    262207 KiB were accepted. It is made on the value in KiB.
+  - /M and /F given twice are refused, like the other switches.
+  - The command line accepts tabs as separators.
+  - The test of the primary display wrote the 32-bit command/status register
+    of the card, which clears the status bits set at that moment. Only the
+    16-bit command register is written.
+  - PCI scan: the multifunction flag of a device was taken from a register
+    left by the previous device. It is read from the header of each
+    device. The number of buses is shown correctly with 256 buses (it
+    showed 000).
+  - The PCI configuration read keeps all the registers, whatever the PCI
+    BIOS does.
+  - /U releases the memory first and restores the vector afterwards, so
+    "Can't uninstall NEWAX" never leaves a resident program without its
+    vector.
+  - The line "Nvidia graphic card: Detected" was erased by the 640x480
+    test of the original VESA functions and is written again.
+  - "Function X" in /S is now "Function: X".
+  - The byte shown as "PCI specification" is the hardware mechanism that
+    the PCI BIOS reports (AL of function B101h: bit 0 = mechanism 1,
+    bit 1 = mechanism 2), not a specification level. The line is now
+    "PCI mechanism".
+
+Build
+
+  - The source did not assemble with ASMC (the JUMPS directive is a TASM
+    directive): it is only read by TASM now (IFDEF ??version).
+  - The 512 bytes of the 4F00h buffer are no longer stored in the file.
+  - The INT 10h vector is read with DOS function 35h instead of through FS
+    and an absolute address. ASMC encoded the FS accesses with 32-bit
+    addresses (3 bytes more each) and TASM with 16-bit ones, so the same
+    source gave files of different size.
+  - The installer variables (17 bytes) took room in the first 92 bytes of
+    the program, which the mode information buffer covers once NEWAX is
+    resident. Those that are written before they are read now live in the
+    FCB area of the PSP; the two that must start at zero share the bytes of
+    old_int_10, which receive the vector at the end of the installation.
+    The 25 bytes that this leaves free hold a message of the installer.
+    The resident memory does not change.
+  - The source is built with TASM /m /w2 and TLINK /t (BUILD.BAT) without
+    errors or warnings. The structures are accessed as [di].ModeInfoBlock.Field
+    and the segment override stays in front of the size (ds: word ptr [...]),
+    TASM drops the overrides that are not needed.
+  - NEWAX.COM is 4476 bytes instead of 5720.
+  - STRUCT.INC: the reserved area of ModeInfoBlock is 190 bytes, which
+    makes the structure 256 bytes long.
+  - Constants that were not used were removed.
+
+Documentation (README.md and NEWAX.TXT)
+
+  - /P: the description was reversed. By default 4F0Ah fails (PMI
+    disabled); /P enables it.
+  - /F: the test of the original 4F06h/4F07h functions never prevented the
+    installation, with or without /F.
+  - 4F05h: the VBIOS call comes first, the failure code is then replaced.
+  - 4F06h, 4F07h: sub-function names and descriptions follow the VBE 3.0
+    specification (BL=02h and BL=82h take a byte offset; BL=04h returns
+    CX=1); the maximum of 524280 pixels was wrong (65535 bytes).
+  - The resident size is 1472 bytes (it was documented as 1.3 KB, and was
+    2005 bytes).
+  - The extended CRTC registers are left unlocked (the notes said they
+    were locked again).
+  - The 4F17h answer is AX=004Fh, not 4F4Fh, and contains the version.
+  - The documents of 0.12 said that 4F02h cleared the visible video
+    memory, but it cleared all of it. It now clears the pages of the mode,
+    as the documents say.
+  - The page count of 4F01h is limited to 32 pages (NumberOfImagePages up
+    to 31).
+  - The description of the unlock key in the introduction contradicted the
+    descriptions of the G80 and pre-G80 registers.
+  - The pre-G80 title in README.md said GeForce 6, the other places and
+    the list of the cards GeForce 7.
+  - "GeForce RTX A4000" is "NVIDIA RTX A4000".
+  - Contents of the archive updated (BUILD.BAT added); a stray "EOF" at the
+    end of NEWAX.TXT removed.
+  - The build instructions of README.md and FILE_ID.DIZ name TASM and TLINK
+    (the source was not tested with ASMC after this version).
+  - The history of the versions is only in this file.
+
+Upgrade: a copy of NEWAX up to 0.12 in memory must be removed first, with the
+/U of that version or by restarting the computer.
+
+
+Version 0.12 (beta)
+-------------------
+
+New: complete 4F07h implementation
+
+  NEWAX 0.12 extends the 4F07h handler with the remaining sub-functions,
+  completing the VESA VBE specification for Display Start Address /
+  Panning:
+
+  BL=02h - Schedule Display Start (alternate)
+    The caller passes a linear byte offset in ECX. NEWAX converts it to X/Y
+    coordinates using the current scanline length, then programs the
+    hardware registers directly. Returns immediately without waiting for
+    retrace.
+
+  BL=82h - Set Display Start during Vertical Retrace (alternate)
+    Identical to BL=02h in coordinate calculation but waits for vertical
+    retrace before programming the hardware registers, unless /V (force
+    VSync off) is active.
+
+  BL=04h - Get Scheduled Display Start Status
+    Returned CX=0 (flip completed). Conservative implementation consistent
+    with the hardware behavior observed on Nvidia GPUs, where BL=02h/82h
+    program the registers synchronously without a pending-flip mechanism.
+    (Corrected in 0.13: the value that means "flip completed" is not 0.)
+
+  This addition fixes compatibility with applications that use the linear
+  addressing mode of 4F07h, including Quake (confirmed working on all tested
+  Nvidia cards where 4F07h was previously broken) and VBETEST.
+
+Improved: hardware compatibility detection
+
+  The Detect_Supported_Nvidia routine has been redesigned with a more
+  reliable approach. The previous method (XOR FFh test on CRTC 3Bh) produced
+  false positives on some pre-G80 cards (GeForce 6200, Quadro FX 540
+  confirmed).
+
+  The new routine uses VESA function 4F06h as an oracle:
+
+  1. Call 4F06h BL=01h (get current scanline length) - save result
+  2. If 4F06h is not supported (AX != 4Fh) -> card is supported by NEWAX
+  3. If 4F06h is supported: unlock CRTC, write 1h to CRTC 3Bh, call 4F06h
+     again
+  4. Restore CRTC 3Bh and lock state
+  5. If the second 4F06h result differs from the first -> CRTC 3Bh affected
+     the scanline length -> card is supported (G80+)
+  6. If results are identical -> CRTC 3Bh has no effect -> card is not
+     supported
+
+  This eliminates the false positives on pre-G80 hardware confirmed in
+  0.11.1 testing.
+
+
+Version 0.11
+------------
+
+New: hardware compatibility detection (Detect_Supported_Nvidia)
+
+  NEWAX 0.11 introduces a new routine that distinguishes supported from
+  unsupported Nvidia cards before installation, using a direct
+  hardware-level test.
+
+  The detection exploits a structural difference between the two families:
+
+  - Supported cards (G80 / GeForce 8 and later) protect their extended CRTC
+    registers behind a lock. After locking CRTC 3Fh, a write to the
+    extended offset register (CRTC 3Bh) has no effect - the register is
+    hardware-protected until unlocked.
+  - Unsupported cards (pre-G80) have no such protection: CRTC 3Bh is freely
+    readable and writable at all times.
+
+  The routine locks CRTC 3Fh, then attempts a non-destructive write
+  (XOR FFh) to CRTC 3Bh and reads back the result:
+
+  - Readback unchanged -> register is protected -> card supported ->
+    installation proceeds
+  - Readback changed -> register is writable -> card not supported ->
+    original values restored, installation refused
+
+  In /S diagnostic mode the test is always run and its result displayed,
+  even on unsupported cards, together with the full PCI information.
+
+New: /V flag - force VSync off
+
+  A new /V command-line argument toggles forced VSync-off mode. When active,
+  the 4F07h BL=80h handler skips the retrace wait loop and sets the display
+  start address immediately. Useful on systems where the retrace wait
+  causes timing problems.
+
+  The VSync status is reported in /S output:
+  - Vsync status: Forced to off
+  - Vsync status: Default
+
+Bugfix: write to interrupt vector table in VGA mode set handler
+
+  In the AH=00h (Set VGA Mode) INT 10h handler, a segment register error
+  caused every VGA mode set to write into the interrupt vector table.
+
+    ; 0.10 - BUGGY: DS still points to segment 0000h (IVT) at this point
+    push  BIOS_INTERRUPT_SEGMENT   ; pushes 0000h
+    pop   ds                       ; DS = 0000h
+    cmp   ds:[BIOS_OFFSET_VGA_VIDEO_MODE], VGA_MAX_VIDEO_MODE
+    ja    vesa_mode_on
+    and   ds:[status_flag_0_tsr], NOT NEWAX_FLAG_VESA_MODE_TSR
+    ;     ^^^ writes to 0000h:status_flag_0_tsr = interrupt vector table!
+
+    ; 0.11 - CORRECT: CS used for TSR data access
+    and   cs:[status_flag_0_tsr], NOT NEWAX_FLAG_VESA_MODE_TSR
+    pop   ds                       ; DS restored after use
+
+  Effect of the bug: on every VGA mode set, one byte of the interrupt vector
+  table was cleared. Depending on the offset of status_flag_0_tsr, this could
+  silently corrupt one of the low interrupt vectors, causing unpredictable
+  system behavior.
+
+Improved: diagnostic messages in /S output
+
+  - "Original 4F06h VESA function" -> "Original Logical Scanline Length
+    (4F06h)"
+  - "Original 4F07h VESA function" -> "Original Display Start
+    Address/Panning (4F07h)"
+
+New: VRAM clear on mode set (4F02h)
+
+  NEWAX now zeroes the video memory when a VESA mode is opened without the
+  no-clear flag (BX bit 15 = 0), replicating the behavior that a correct
+  VBIOS should provide. Both banked and linear framebuffer modes are
+  supported, including planar modes.
+
+  The clear sequence:
+
+  1. If the no-clear flag (BX bit 15) is set, the clear is skipped entirely.
+  2. For linear modes: the mode is temporarily reopened in banked form to
+     allow bank-switched access, the clear is performed, then the mode is
+     reopened in linear form.
+  3. The number of 64KB banks to clear equals TotalMemory from
+     VbeInfoBlock; for planar modes this is divided by 4 (one bank covers 4
+     planes).
+  4. Each bank is selected via INT 10h 4F05h, then zeroed with REP STOSD.
+  5. Bank 0 is restored on exit.
+
+Code quality: symbolic constants in 4F05h handler
+
+  The literal values 3h and 2h used in the 4F05h planar alignment check have
+  been replaced with named constants NEWAX_PLANAR_MODE and
+  VGA_PLANER_PLANE_SHIFT, consistent with the rest of the codebase.

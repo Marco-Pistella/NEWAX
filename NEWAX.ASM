@@ -1,585 +1,615 @@
+;	NEWAX - Nvidia kEpler/maxWell/pAscal fiX
 	.386
+IFDEF	??version
+;	TASM: JUMPS expands conditional jumps that are out of short range (MASM does it automatically)
+	JUMPS
+ENDIF
 	CODE SEGMENT PARA PUBLIC USE16 'CODE'
 	ASSUME CS:CODE,DS:CODE,ES:CODE,SS:CODE
 	ORG 100h
 
-	include CONST.INC
 	include STRUCT.INC
+	include CONST.INC
 
 start_code:
 	jmp	install
+
+;	The bytes between the entry jump and the resident code are only needed while NEWAX is
+;	being installed. Once it is resident they, together with the PSP area from offset
+;	NEWAX_MODE_INFO, hold the 256 bytes of the mode information block used by function 4F02h.
+;	They are filled with two messages of the installer, so that they take no room in the file
+;	(0Dh,0Ah and '$' end every message).
+
+dos_message_00:
+	DB	'Nvidia kEpler/maxWell/pAscal fiX - NEWAX ',NEWAX_VER,' - NVIDIA mode',0Dh,0Ah,'$'
+dos_message_07:
+	DB	'One page mode: Enabled',0Dh,0Ah,'$'
+
+	IF	($ - start_code) GT (NEWAX_RESIDENT_START - 100h)
+	.ERR
+	ENDIF
+	ORG	NEWAX_RESIDENT_START
+
+;#############################################################################
+;
+;	INT 10h handler
+;
+;	The functions are tested in the order in which the applications call them, the most
+;	frequent first: 4F05h (bank), 4F07h (display start), 4F01h (mode information).
+;	4F05h, 4F06h and 4F07h only matter while a VESA mode that NEWAX handles is open
+;	(BankCount is not 0). Any call that NEWAX does not handle is handed to the
+;	previous handler as soon as possible.
+;
+;#############################################################################
+
 new_int_10:
 	cmp	ax,(VESA_ID SHL 8h) + VESA_FUNC_SET_BANK
-	jne	test_vga_open_video_mode
-	pushf
-	call 	cs: dword ptr [old_int_10_off]
-	test	cs: byte ptr [status_flag_0_tsr],NEWAX_FLAG_VESA_MODE_TSR
-	je	no_fix_4f05_vram
-	or	bl,bl
-	jne	no_fix_4f05_vram
-	push	dx
-	cmp	cs: byte ptr [shift_mode_size],NEWAX_PLANAR_MODE
-	jne	no_planar_align_5
-	shl	dx,VGA_PLANER_PLANE_SHIFT
-no_planar_align_5:
-	cmp	dx,cs: word ptr [vesa_memory]
-	pop	dx
-	jae	no_fix_4f05_vram
-	mov	ax,VESA_ID
-no_fix_4f05_vram:
+	je	vbe_set_bank
+	cmp	ah,VESA_ID
+	jne	not_vbe_function
+	cmp	al,VESA_FUNC_SET_GET_START_ADDRESS
+	je	vbe_display_start
+	cmp	al,VESA_FUNC_GET_VIDEO_MODE_INFO
+	je	vbe_mode_info
+	cmp	al,VESA_FUNC_SET_GET_SCANLINE
+	je	vbe_scanline
+	jb	vbe_low_function
+
+vbe_high_function:
+	cmp	al,VESA_FUNC_RETURN_VBE
+	jne	vbe_not_pmi
+
+;	4F0Ah: the protected mode interface of the VBIOS bypasses INT 10h, so it is hidden unless /P is active
+
+	test	cs: byte ptr [status_flag],NEWAX_FLAG_PMI
+	jne	chain_int_10
+vbe_fail:
+	mov	ax,(VESA_FAIL SHL 8h) + VESA_ID
 	iret
-test_vga_open_video_mode:
-	cmp	ah,VGA_FUNC_SET_MODE
-	jne	continue_int_10_0
+vbe_not_pmi:
+	cmp	al,VESA_FUNC_MPID_FUNC
+	jne	chain_int_10
+	cmp	bx,'MP'
+	jne	chain_int_10
+	push	cs
+	pop	es
+	mov	bx,NEWAX_MPID_SIGNATURE
+	jmp	vbe_ok
+
+;	4F05h: the VBIOS rejects banks beyond 4 MiB although it has already selected them.
+;	The failure is turned into a success when the bank lies inside the video memory of
+;	the open mode (BankCount is 0 while no mode of NEWAX is open, so nothing is changed
+;	then). The previous handler is called in line (no Call_Old_Int_10), because
+;	applications call this function more often than any other.
+
+vbe_set_bank:
+	test	bx,bx
+	jne	chain_int_10
 	pushf
-	call 	cs: dword ptr [old_int_10_off]
+	call	cs: dword ptr [old_int_10]
+	cmp	ax,VESA_ID
+	je	vbe_iret
+	cmp	dx,cs: word ptr [NEWAX_MODE_INFO].ModeInfoBlock.BankCount
+	jb	vbe_ok
+	iret
+
+vbe_low_function:
+	cmp	al,VESA_FUNC_OPEN_VIDEO_MODE
+	je	vbe_set_mode
+	test	al,al
+	jne	chain_int_10
+
+;	4F00h: report the forced memory size and/or VBE 2.0
+
+vbe_controller_info:
+	call	Call_Old_Int_10
+	cmp	ax,VESA_ID
+	jne	vbe_iret
+	mov	al,cs: byte ptr [status_flag]
+	test	al,NEWAX_FLAG_VESA2
+	je	vbe_no_vesa_2
+	mov	es: word ptr [di].VbeInfoBlock.VbeVersion,VESA_2
+vbe_no_vesa_2:
+	test	al,NEWAX_FLAG_FORCE_MEMORY
+	je	vbe_ok
+	mov	ax,cs: word ptr [vesa_memory]
+	mov	es: word ptr [di].VbeInfoBlock.TotalMemory,ax
+vbe_ok:
+	mov	ax,VESA_ID
+vbe_iret:
+	iret
+
+not_vbe_function:
+	test	ah,ah
+	je	vga_set_mode
+chain_int_10:
+	jmp	cs: dword ptr [old_int_10]
+
+;	AH=00h: a standard VGA mode ends the VESA mode, the extended start address is cleared in any case
+
+vga_set_mode:
+	call	Call_Old_Int_10
 	pusha
 	push	ds
 	push	BIOS_INTERRUPT_SEGMENT
 	pop	ds
 	cmp	ds: byte ptr [BIOS_OFFSET_VGA_VIDEO_MODE],VGA_MAX_VIDEO_MODE
-	ja	vesa_mode_on
-	and	cs: byte ptr [status_flag_0_tsr],NOT NEWAX_FLAG_VESA_MODE_TSR
-vesa_mode_on:
-	call	Reset_Nvidia_Start_Address
 	pop	ds
+	ja	vga_keep_vesa_mode
+	mov	cs: word ptr [NEWAX_MODE_INFO].ModeInfoBlock.BankCount,0h
+vga_keep_vesa_mode:
+	call	Reset_Nvidia_Start_Address
 	popa
 	iret
-continue_int_10_0:
-	cmp	ax,(VESA_ID SHL 8h) + VESA_FUNC_MPID_FUNC
-	jne	continue_int_10_1
-	cmp	bx,'MP'
-	jne	continue_int_10_1
-	push	cs
-	pop	es
-	mov	ax,VESA_ID
-	iret
-continue_int_10_1:
-	cmp	ax,(VESA_ID SHL 8h) + VESA_FUNC_RETURN_VBE
-	jne	continue_int_10_2
-	test	cs: byte ptr [status_flag_0_tsr],NEWAX_VBEPMI_FLAG_TSR
-	jne	go_int_10
-	mov	ax,(VESA_FAIL SHL 8h) + VESA_ID
-	iret	
-continue_int_10_2:
-	cmp	ax,(VESA_ID SHL 8h) + VESA_FUNC_OPEN_VIDEO_MODE
-	jne	continue_int_10_3
-	mov	cs: word ptr [vesa_mode],bx
-	pushf
-	call 	cs: dword ptr [old_int_10_off]
-	cmp	ax,VESA_ID
-	jne	fail_open_vesa_mode
-	pusha
-	push	ds
-	push	es
-	push	cs
+
+;#############################################################################
+;
+;	4F07h: display start (and, with BL=02h/82h, display start in bytes)
+;
+;	CRTC start address:
+;	- planar modes: a byte of each plane, the horizontal panning is the pixel inside that byte
+;	- the other modes: a doubleword, the horizontal panning is counted in half pixels (bytes) 
+;
+;#############################################################################
+
+vbe_display_start:
+	cmp	cs: word ptr [NEWAX_MODE_INFO].ModeInfoBlock.BankCount,0h
+	je	chain_int_10
+	test	bh,bh
+	jne	chain_int_10
+	cmp	bl,VESA_GET_START_ADDRESS
+	jne	start_no_get
+	mov	cx,cs: word ptr [NEWAX_MODE_INFO].ModeInfoBlock.StartX
+	mov	dx,cs: word ptr [NEWAX_MODE_INFO].ModeInfoBlock.StartY
+	jmp	vbe_ok
+start_no_get:
+	cmp	bl,VESA_GET_START_ADDRESS_STATUS
+	jne	start_no_status
+	mov	cx,NEWAX_FLIP_DONE
+	jmp	vbe_ok
+start_fail:
 	pop	ds
-	push	cs
-	pop	es
-	and	ds: byte ptr [status_flag_0_tsr],NOT NEWAX_FLAG_VESA_MODE_TSR
-	mov	ax,(VESA_ID SHL 8h) + VESA_FUNC_GET_VIDEO_MODE_INFO
-	mov	cx,ds: word ptr [vesa_mode]
-	and	cx,VESA_MAX_MODE
-	mov	di,OFFSET vesa_buffer_func_1
-	int	VIDEO_INTERRUPT
-	cmp	ax,VESA_ID
-	jne	end_open_vesa
-	mov	al,ds: byte ptr [di].ModeInfoBlock.WinAAttributes
-	and	al,VESA_WINDOW_READIBLE OR VESA_WINDOW_WRITEABLE
-	cmp	al,VESA_WINDOW_READIBLE OR VESA_WINDOW_WRITEABLE
-	jne	end_open_vesa
-	cmp	ds: word ptr [di].ModeInfoBlock.WinSize,VESA_WINDOWS_DEFAULT_SIZE
-	jne	end_open_vesa
-	cmp	ds: word ptr [di].ModeInfoBlock.WinGranularity,VESA_WINDOWS_DEFAULT_GRANULARITY
-	jne	end_open_vesa
-	mov	ax,ds: word ptr [di].ModeInfoBlock.BytesPerScanLine
-	mov	ds: word ptr [byte_per_scanline],ax
-	mov	ax,ds: word ptr [di].ModeInfoBlock.XResolution
-	mov	ds: word ptr [x_res],ax
-	mov	ax,ds: word ptr [di].ModeInfoBlock.YResolution
-	mov	ds: word ptr [y_res],ax
-	mov	ax,NEWAX_PLANAR_MODE
-	cmp	ds: byte ptr [di].ModeInfoBlock.MemoryModel,VESA_PLANAR
-	je	ok_vesa_mode
-	dec	ax
-	cmp	ds: byte ptr [di].ModeInfoBlock.MemoryModel,VESA_PACKED
-	je	ok_vesa_mode
-	cmp	ds: byte ptr [di].ModeInfoBlock.MemoryModel,VESA_DIRECT_COLOR
-	jne	end_open_vesa
-	inc	ah
-	cmp	ds: byte ptr [di].ModeInfoBlock.BitsPerPixel,VESA_32BPP
-	jne	ok_vesa_mode	
-	inc	ah
-ok_vesa_mode:
-	mov	ds: word ptr [shift_mode_size],ax
-	or	ds: byte ptr [status_flag_0_tsr],NEWAX_FLAG_VESA_MODE_TSR
-	mov	ds: word ptr [start_x],VESA_INIT_START_ADDRESS_X
-	mov	ds: word ptr [start_y],VESA_INIT_START_ADDRESS_Y
-	test	ds: byte ptr [vesa_mode + SIZEOF BYTE],VESA_OPEN_CLEAR_FLAG
-	jne	end_open_vesa
-	test	ds: byte ptr [vesa_mode + SIZEOF BYTE],VESA_OPEN_LINEAR_FLAG
-	je	no_linear_mode_1
-	mov	ax,(VESA_ID SHL 8h) + VESA_FUNC_OPEN_VIDEO_MODE
-	mov	bx,ds: word ptr [vesa_mode]
-	and	bh,NOT VESA_OPEN_LINEAR_FLAG
-	pushf
-	call 	cs: dword ptr [old_int_10_off]
-no_linear_mode_1:
-	mov	si,ds: word ptr [vesa_memory]
-	cmp	ds: byte ptr [di].ModeInfoBlock.MemoryModel,VESA_PLANAR
-	jne	clear_vram
-	shr	si,VGA_PLANER_PLANE_SHIFT
-clear_vram:
-	push	eax
-	xor	bp,bp
-	mov	es,ds: word ptr [di].ModeInfoBlock.WinASegment
-	xor	di,di
-loop_clear_vram:
-	mov	ax,(VESA_ID SHL 8h) + VESA_FUNC_SET_BANK
-	xor	bx,bx
-	mov	dx,bp
-	int	VIDEO_INTERRUPT
-	xor	eax,eax
-	mov	cx,HW_SEGMENT_SIZE / SIZEOF DWORD
-	rep	stosd
-	inc	bp
-	cmp	bp,si
-	jb	loop_clear_vram
-	mov	ax,(VESA_ID SHL 8h) + VESA_FUNC_SET_BANK
-	xor	bx,bx
-	xor	dx,dx
-	int	VIDEO_INTERRUPT
-	pop	eax
-	test	ds: byte ptr [vesa_mode + SIZEOF BYTE],VESA_OPEN_LINEAR_FLAG
-	je	end_open_vesa
-	mov	ax,(VESA_ID SHL 8h) + VESA_FUNC_OPEN_VIDEO_MODE
-	mov	bx,ds: word ptr [vesa_mode]
-	pushf
-	call 	cs: dword ptr [old_int_10_off]
-end_open_vesa:
-	call	Reset_Nvidia_Start_Address
-	pop	es
-	pop	ds
-	popa
-fail_open_vesa_mode:
-	iret
-continue_int_10_3:
-	cmp	ax,(VESA_ID SHL 8h) + VESA_FUNC_SET_GET_SCANLINE
-	jne	continue_int_10_4
-	test	cs: byte ptr [status_flag_0_tsr],NEWAX_FLAG_VESA_MODE_TSR
-	je	go_int_10
+	popad
+	jmp	vbe_fail
+start_no_status:
+	test	bl,VESA_SET_START_ADDRESS_INVALID
+	jne	chain_int_10
 	pushad
 	push	ds
 	push	cs
 	pop	ds
-	cmp	bl,VESA_SET_SCANLINE_LEN_PIXEL
-	jne	scanline_1
-entry_for_pixel:
-	cmp	cx,ds: word ptr [x_res]
-	jb	fail_scanline
-	and	cx,0FFF8h
-	mov	si,cx
-	mov	ax,ds: word ptr [shift_mode_size]
-	shr	cx,1h
-	cmp	ah,2h
-	je	set_offset
-	shr	cx,1h
-	cmp	ah,1h
-	je	set_offset
-	shr	cx,1h
-	cmp	ax,2h
-	je	set_offset
-	shr	cx,1h
-set_offset:
-	movzx	ebx,cx
-	shl	ebx,3h
-	cmp	ebx,VESA_MAX_HORIZONTAL_BYTE
-	ja	fail_scanline
-	movzx	eax,ds: word ptr [vesa_memory]
-	shl	eax,10h
-	xor	edx,edx
-	div	ebx
-	movzx	edx,ds: word ptr [y_res]
-	cmp	eax,edx
-	jb	fail_scanline
-	xchg	eax,ebp
-	call	Set_Nvidia_Complete_Offset
-	cmp	ds: byte ptr [shift_mode_size],3h
-	jne	no_planar_scanline
-	shr	ebx,2h
-	mov	si,bx
-	shl	si,3h
-no_planar_scanline:
-	cmp	ebp,VESA_MAX_VERTICAL_PIXEL
-	jbe	valid_vertical_pixel
-	mov	ebp,VESA_MAX_VERTICAL_PIXEL
-valid_vertical_pixel:
-	mov	ds: word ptr [byte_per_scanline],bx
-	mov	ds: word ptr [pixel_per_scanline],si
-	mov	ds: word ptr [max_scanline],bp
-enter_get_scanline:
-	pop	ds
-	popad
-	mov	bx,cs: word ptr [byte_per_scanline]
-	mov	cx,cs: word ptr [pixel_per_scanline]
-	mov	dx,cs: word ptr [max_scanline]
-	mov	ax,VESA_ID
-	iret
-scanline_1:
-	cmp	bl,VESA_GET_SCANLINE_LEN
-	jne	scanline_2
-	movzx	ebx,ds: word ptr [byte_per_scanline]
-	mov	cx,bx
-	mov	ax,ds: word ptr [shift_mode_size]
-	cmp	ax,3h
-	jne	no_planar_get
-	shl	cx,3h
-	jmp	exit_get_scanline
-no_planar_get:
-	cmp	ax,2h
-	je	exit_get_scanline
-	shr	cx,1h
-	cmp	ah,1h
-	je	exit_get_scanline
-	shr	cx,1h
-exit_get_scanline:
-	movzx	eax,ds: word ptr [vesa_memory]
-	shl	eax,10h
-	xor	edx,edx
-	div	ebx
-	cmp	eax,VESA_MAX_VERTICAL_PIXEL
-	jbe	valid_vertical_pixel_get
-	mov	eax,VESA_MAX_VERTICAL_PIXEL
-valid_vertical_pixel_get:
-	mov	ds: word ptr [pixel_per_scanline],cx
-	mov	ds: word ptr [max_scanline],ax
-	jmp	enter_get_scanline
-scanline_2:
-	cmp	bl,VESA_SET_SCANLINE_LEN_BYTE
-	jne	scanline_3
-	movzx	ecx,cx
-	mov	ax,ds: word ptr [shift_mode_size]
-	cmp	ax,3h
-	jne	set_pixel_1
-	shl	ecx,3h
-	cmp	ecx,VESA_MAX_HORIZONTAL_BYTE
-	ja	fail_scanline
-	jmp	entry_for_pixel
-set_pixel_1:
-	cmp	ax,2h
-	je	entry_for_pixel
-	shr	cx,1h
-	cmp	ah,1h
-	je	entry_for_pixel
-	shr	cx,1h
-	jmp	entry_for_pixel
-scanline_3:
-	cmp	bl,VESA_GET_MAX_SCANLINE_LEN
-	jne	continue_int_10
-	movzx	eax,ds: word ptr [vesa_memory]
-	shl	eax,10h
-	xor	edx,edx
-	movzx	ebx,ds: word ptr [y_res]
-	div	ebx
-	cmp	eax,VESA_MAX_HORIZONTAL_BYTE
-	jb	valid_max_scanline
-	mov	eax,VESA_MAX_HORIZONTAL_BYTE
-valid_max_scanline:
-	xchg	eax,ebx
-	mov	ax,ds: word ptr [shift_mode_size]
-	cmp	ax,3h
-	jne	get_max_pixel_1
-	and	ebx,0FFFFFFF0h
-	mov	ecx,ebx
-	shl	ecx,3h
-	cmp	ecx,VESA_MAX_HORIZONTAL_BYTE
-	jbe	calc_ver_max
-	mov	ecx,0FFF0h
-	mov	ebx,0FFFh
-	jmp	calc_ver_max	
-get_max_pixel_1:
-	and	ebx,0FFFFFFF8h
-	mov	ecx,ebx
-	cmp	ax,2h
-	je	calc_ver_max
-	mov	ecx,ebx
-	shr	ecx,1h
-	cmp	ah,1h
-	je	calc_ver_max
-	shr	ecx,1h
-calc_ver_max:
-	movzx	edx,ds: word ptr [x_res]
-	cmp	ecx,edx
-	jb	fail_scanline
-	movzx	eax,ds: word ptr [vesa_memory]
-	shl	eax,10h
-	xor	edx,edx
-	div	ebx
-	cmp	eax,VESA_MAX_VERTICAL_PIXEL
-	jbe	valid_max_vertical
-	mov	eax,VESA_MAX_VERTICAL_PIXEL
-valid_max_vertical:
-	mov	ds: word ptr [byte_per_scanline],bx
-	mov	ds: word ptr [pixel_per_scanline],cx
-	mov	ds: word ptr [max_scanline],ax
-	jmp	enter_get_scanline
-continue_int_10:
-	pop	ds
-	popad
-	jmp	go_int_10
-fail_scanline:
-	pop	ds
-	popad
-	mov	ax,(VESA_FAIL SHL 8h) + VESA_ID
-	iret
-continue_int_10_4:
-	cmp	ax,(VESA_ID SHL 8h) + VESA_FUNC_SET_GET_START_ADDRESS
-	jne	continue_int_10_5
-	test	cs: byte ptr [status_flag_0_tsr],NEWAX_FLAG_VESA_MODE_TSR
-	je	go_int_10
-	or	bh,bh
-	jne	go_int_10
-	cmp	bl,VESA_GET_START_ADDRESS
-	jne	test_set_address
-	mov	cx,cs: word ptr [start_x]
-	mov	dx,cs: word ptr [start_y]
-	mov	ax,VESA_ID
-	iret
-test_set_address:
-	pusha
-	mov	si,cx
-	mov	di,dx
-	call	Get_CRTC_Port
-	add	dl,VGA_INPUT_STATUS_REGISTER_DIFF
-	cmp	bl,VESA_SET_START_ADDRESS
-	je	set_start_address
-	cmp	bl,VESA_SET_START_ADDRESS_RETRACE
-	je	check_vretrace_status
-	cmp	bl,VESA_GET_START_ADDRESS_STATUS
-	jne	check_linear_start_address
-	popa
-	xor	cx,cx
-	jmp	exit_start_address
-check_linear_start_address:
-	cmp	bl,VESA_SET_START_ADDRESS_LINEAR
-	je	set_linear_address
-	cmp	bl,VESA_SET_START_ADDRESS_LINEAR_RETRACE
-	jne	no_standard_vesa_func
-set_linear_address:
-
-	push	eax
-	push	edx
-	push	ecx
-	movzx	eax,cs: word ptr [byte_per_scanline]
-	xor	edx,edx
-	xchg	eax,ecx
-	div	ecx
-	cmp	eax,VESA_MAX_VERTICAL_PIXEL
-	jbe	valid_linear_vertical_pixel
-	pop	ecx
-	pop	edx
-	pop	eax
-	popa
-	mov	ax,(VESA_FAIL SHL 8h) + VESA_ID
-	iret
-valid_linear_vertical_pixel:
+	test	bl,VESA_SET_START_ADDRESS_LINEAR
+	je	start_from_pixel
+	mov	ax,cx
+	shr	ecx,HW_32BIT_HIGH
+	mov	dx,cx
+	cmp	dx,ds: word ptr [NEWAX_MODE_INFO].ModeInfoBlock.BytesPerScanLine
+	jae	start_fail
+	div	ds: word ptr [NEWAX_MODE_INFO].ModeInfoBlock.BytesPerScanLine
+	push	ax
 	xchg	ax,dx
-	cmp	cs: byte ptr [shift_mode_size],NEWAX_PLANAR_MODE
-	jne	no_planar_align_6
+	xor	dx,dx
+	movzx	cx,ds: byte ptr [NEWAX_MODE_INFO].ModeInfoBlock.BytesPerPixel
+	jcxz	start_linear_planar
+	div	cx
+	jmp	start_linear_pixel
+start_linear_planar:
 	shl	ax,VGA_ALIGN_PLANAR_MODE
-no_planar_align_6:
-	mov	cl,cs: byte ptr [shift_mode_size + 1h]
-	shr	ax,cl
-	xchg	ax,si
-	mov	di,dx
-	pop	ecx
-	pop	edx
-	pop	eax
-	mov	cs: word ptr [start_x],si
-	mov	cs: word ptr [start_y],di
-	cmp	bl,VESA_SET_START_ADDRESS_LINEAR
-	je	set_start_address
-	jmp	check_vretrace_status
-
-no_standard_vesa_func:
-	popa
-	jmp	go_int_10
-check_vretrace_status:
-	test	cs: byte ptr [status_flag_0_tsr],NEWAX_VSYNC_OFF_FLAG_TSR
-	jne	set_start_address
-vretrace_off:
-	in	al,dx
-	test	al,VGA_RETRACE
-	jne	vretrace_off
-vretrace_on:
-	in	al,dx
-	test	al,VGA_RETRACE
-	je	vretrace_on
-set_start_address:
-	sub	dx,VGA_INPUT_STATUS_REGISTER_DIFF
-	push	dx
-	mov	cx,cs: word ptr [shift_mode_size]
-	mov	ax,cs: word ptr [byte_per_scanline]
-	cmp	cl,3h
-	je	vesa_planar_mode_1
-	shr	ax,cl
-vesa_planar_mode_1:
-	mul	di
-	mov	bx,si
-	xchg	cl,ch
-	shl	bx,cl
-	xchg	cl,ch
-	shr	bx,cl
-	add	ax,bx
-	adc	dx,ZERO
-	mov	bx,si
-	sub	cl,ch
-	mov	bh,1h
-	shl	bh,cl
-	dec	bh
-	and	bl,bh
-	sub	cl,3h
-	neg	cl
-	shl	bl,cl
-	and	bl,7h
+start_linear_pixel:
 	xchg	ax,cx
-	mov	si,dx
 	pop	dx
+start_from_pixel:
+	mov	ds: word ptr [NEWAX_MODE_INFO].ModeInfoBlock.StartX,cx
+	mov	ds: word ptr [NEWAX_MODE_INFO].ModeInfoBlock.StartY,dx
+	movzx	eax,dx
+	movzx	edx,ds: word ptr [NEWAX_MODE_INFO].ModeInfoBlock.BytesPerScanLine
+	imul	eax,edx
+	movzx	edx,cx
+	movzx	ecx,ds: byte ptr [NEWAX_MODE_INFO].ModeInfoBlock.BytesPerPixel
+	jcxz	start_planar
+	imul	edx,ecx
+	add	eax,edx
+	mov	bh,al
+	and	bh,(1h SHL HW_DWORD_SHIFT) - 1h
+	add	bh,bh
+	shr	eax,HW_DWORD_SHIFT
+	jmp	start_address_ready
+start_planar:
+	mov	bh,dl
+	and	bh,(1h SHL VGA_ALIGN_PLANAR_MODE) - 1h
+	shr	dx,VGA_ALIGN_PLANAR_MODE
+	add	eax,edx
+start_address_ready:
+	xchg	eax,esi
+	call	Get_CRTC_Port
+	test	bl,VESA_SET_START_ADDRESS_RETRACE
+	je	start_program
+	test	ds: byte ptr [status_flag],NEWAX_FLAG_VSYNC_OFF
+	jne	start_program
+	add	dl,VGA_INPUT_STATUS_REGISTER_DIFF
+	xor	cx,cx
+wait_retrace_end:
+	in	al,dx
+	test	al,VGA_RETRACE
+	loopne	wait_retrace_end
+	xor	cx,cx
+wait_retrace_start:
+	in	al,dx
+	test	al,VGA_RETRACE
+	loope	wait_retrace_start
+	sub	dl,VGA_INPUT_STATUS_REGISTER_DIFF
+start_program:
+	mov	cx,si
 	mov	al,VGA_LOW_START_ADDRESS
-	out	dx,al
-	inc	dx
-	mov	al,cl
-	out	dx,al
-	dec	dx
+	mov	ah,cl
+	out	dx,ax
 	mov	al,VGA_HIGH_START_ADDRESS
-	out	dx,al
-	inc	dx
-	mov	al,ch
-	out	dx,al
-	dec	dx
+	mov	ah,ch
+	out	dx,ax
+	shr	esi,HW_32BIT_HIGH
 	mov	cx,si
 	call	Set_Nvidia_Extended_Start_Address
-	add	dx,VGA_INPUT_STATUS_REGISTER_DIFF
+	add	dl,VGA_INPUT_STATUS_REGISTER_DIFF
 	in	al,dx
-	push	dx
-	mov	al,VGA_HORIZONTAL_PEL_PANNING
-	mov	dx,VGA_ATTRIBUTE_PORT
+	mov	dl,LOW VGA_ATTRIBUTE_PORT
+	mov	al,VGA_HORIZONTAL_PEL_PANNING OR VGA_PAS_BIT
 	out	dx,al
-	mov	al,bl
+	mov	al,bh
 	out	dx,al
-	pop	dx
-	in	al,dx
-	mov	dx,VGA_ATTRIBUTE_PORT
-	mov	al,VGA_PAS_BIT
-	out	dx,al
-	popa
+	pop	ds
+	popad
+	jmp	vbe_ok
 
-	cmp	bl,VESA_SET_START_ADDRESS_LINEAR
-	je	exit_start_address
-	cmp	bl,VESA_SET_START_ADDRESS_LINEAR_RETRACE
-	je	exit_start_address
+;#############################################################################
+;
+;	4F06h: logical scan line length
+;
+;	All the lengths are multiples of a granule: 8 pixels (VBE bytes per pixel * 8 bytes) in
+;	the packed and direct color modes, 16 pixels (2 bytes of each plane) in the planar modes.
+;	Lengths in pixels and in bytes are rounded up to the next granule, the maximum is rounded down.
+;	The CRTC offset register counts 8 bytes (packed) or 2 bytes (planar).
+;
+;#############################################################################
 
-	mov	cs: word ptr [start_x],cx
-	mov	cs: word ptr [start_y],dx
-exit_start_address:
-	mov	ax,VESA_ID
-	iret
-continue_int_10_5:
-	cmp	ax,(VESA_ID SHL 8h) + VESA_FUNC_GET_VIDEO_MODE_INFO
-	jne	continue_int_10_6
-	pushf
-	call 	cs: dword ptr [old_int_10_off]
-	cmp	ax,VESA_ID
-	jne	fail_info_vesa_mode
-	test	cs: byte ptr [status_flag_0_tsr],NEWAX_ONE_PAGE_FLAG_TSR
-	je	set_page_number
-	mov	es: byte ptr [di].ModeInfoBlock.LinNumberOfImagePages,VESA_ONE_PAGE_AVAILABLE
-	mov	es: byte ptr [di].ModeInfoBlock.NumberOfImagePages,VESA_ONE_PAGE_AVAILABLE
-	mov	es: byte ptr [di].ModeInfoBlock.BnkNumberOfImagePages,VESA_ONE_PAGE_AVAILABLE
-	jmp	fail_info_vesa_mode
-set_page_number:
+vbe_scanline:
+	cmp	cs: word ptr [NEWAX_MODE_INFO].ModeInfoBlock.BankCount,0h
+	je	chain_int_10
+	cmp	bl,VESA_GET_MAX_SCANLINE_LEN
+	ja	chain_int_10
 	pushad
+	push	ds
+	push	cs
+	pop	ds
+	movzx	esi,ds: byte ptr [NEWAX_MODE_INFO].ModeInfoBlock.BytesPerPixel
+	movzx	edi,ds: word ptr [NEWAX_MODE_INFO].ModeInfoBlock.BytesPerScanLine
+	cmp	bl,VESA_GET_SCANLINE_LEN
+	je	scanline_report
+	movzx	ecx,cx
+	imul	ebp,esi,1h SHL NEWAX_GRANULE_SHIFT
+	test	si,si
+	jne	scanline_granule
+	mov	bp,NEWAX_PLANAR_GRANULE
+scanline_granule:
+	cmp	bl,VESA_SET_SCANLINE_LEN_BYTE
+	je	scanline_from_byte
+	jb	scanline_from_pixel
+	mov	eax,ds: dword ptr [video_bytes]
+	movzx	ecx,ds: word ptr [NEWAX_MODE_INFO].ModeInfoBlock.YResolution
+	xor	edx,edx
+	div	ecx
+;	ECX is the zero extended YResolution, so the high word is already 0
+	mov	cx,VESA_MAX_SCANLINE_BYTES
+	test	si,si
+	jne	scanline_maximum_limit
+	shr	eax,VGA_PLANAR_PLANE_SHIFT
+	mov	cx,NEWAX_PLANAR_MAX_BYTE
+scanline_maximum_limit:
+	cmp	eax,ecx
+	jbe	scanline_divide
+	mov	eax,ecx
+	jmp	scanline_divide
+scanline_from_pixel:
+	test	si,si
+	je	scanline_planar_pixel
+	imul	ecx,esi
+	jmp	scanline_from_byte
+scanline_planar_pixel:
+	add	ecx,(1h SHL NEWAX_GRANULE_SHIFT) - 1h
+	shr	ecx,NEWAX_GRANULE_SHIFT
+scanline_from_byte:
+	lea	eax,[ecx + ebp - 1h]
+scanline_divide:
+;	EAX is less than 80000000h, so CDQ clears EDX
+	cdq
+	div	ebp
+	test	ax,ax
+	je	scanline_fail
+	mul	bp
+	test	dx,dx
+	jne	scanline_fail
+	xchg	eax,edi
+	call	Scanline_Info
+	cmp	eax,VESA_MAX_PIXELS
+	ja	scanline_fail
+	cmp	ax,ds: word ptr [NEWAX_MODE_INFO].ModeInfoBlock.XResolution
+	jb	scanline_fail
+	cmp	dx,ds: word ptr [NEWAX_MODE_INFO].ModeInfoBlock.YResolution
+	jb	scanline_fail
+	cmp	bl,VESA_GET_MAX_SCANLINE_LEN
+	je	scanline_report
+	mov	ds: word ptr [NEWAX_MODE_INFO].ModeInfoBlock.BytesPerScanLine,di
+	mov	cx,di
+	shr	cx,1h
+	test	si,si
+	je	scanline_set_offset
+	shr	cx,VGA_PLANAR_PLANE_SHIFT
+scanline_set_offset:
+	call	Get_CRTC_Port
+	mov	al,VGA_CRTC_OFFSET
+	mov	ah,cl
+	out	dx,ax
+	mov	ax,(NVIDIA_CRTC_UNLOCK_VALUE SHL 8h) + NVIDIA_CRTC_UNLOCK_REG
+	out	dx,ax
+	mov	al,NVIDIA_EXTENDED_OFFSET
+	mov	ah,ch
+	out	dx,ax
+scanline_report:
+	call	Scanline_Info
+	mov	bp,sp
+	mov	ss: word ptr [bp + SCAN_FRAME_BX],di
+	mov	ss: word ptr [bp + SCAN_FRAME_CX],ax
+	mov	ss: word ptr [bp + SCAN_FRAME_DX],dx
+	pop	ds
+	popad
+	jmp	vbe_ok
+scanline_fail:
+	pop	ds
+	popad
+	jmp	vbe_fail
+
+;	4F01h: number of image pages that fit in the video memory (NumberOfImagePages is the
+;	number of pages minus one, limited to VESA_MAX_PAGE_AVAILABLE pages). Only the graphics
+;	modes are corrected: text, CGA and Hercules modes are returned as the VBIOS made them.
+
+vbe_mode_info:
+	call	Call_Old_Int_10
+	cmp	ax,VESA_ID
+	jne	mode_info_iret
+	pushad
+	mov	cl,es: byte ptr [di].ModeInfoBlock.MemoryModel
+	sub	cl,VESA_PLANAR
+	jb	mode_info_exit
+	xor	ax,ax
+	test	cs: byte ptr [status_flag],NEWAX_FLAG_ONE_PAGE
+	jne	store_image_pages
 	mov	ax,es: word ptr [di].ModeInfoBlock.BytesPerScanLine
-	cmp	es: byte ptr [di].ModeInfoBlock.MemoryModel,VESA_PLANAR
-	jne	no_planar_correction
-	shl	ax,2h
-no_planar_correction:
 	mul	es: word ptr [di].ModeInfoBlock.YResolution
 	push	dx
 	push	ax
-	pop	esi
-	movzx	eax,cs: word ptr [vesa_memory]
-	shl	eax,10h
+	pop	ebx
+	test	ebx,ebx
+	je	store_image_pages
+	mov	eax,cs: dword ptr [video_bytes]
+	test	cl,cl
+	jne	count_image_pages
+	shr	eax,VGA_PLANAR_PLANE_SHIFT
+count_image_pages:
 	xor	edx,edx
-	div	esi
-	or	eax,eax
-	je	no_page_available
+	div	ebx
 	cmp	eax,VESA_MAX_PAGE_AVAILABLE
-	jbe	valid_pages
+	jb	limit_image_pages
 	mov	al,VESA_MAX_PAGE_AVAILABLE
-valid_pages:
-	dec	ax
-no_page_available:
-	mov	es: byte ptr [di].ModeInfoBlock.LinNumberOfImagePages,al
+limit_image_pages:
+	sub	al,1
+	adc	al,0
+store_image_pages:
 	mov	es: byte ptr [di].ModeInfoBlock.NumberOfImagePages,al
-	mov	es: byte ptr [di].ModeInfoBlock.BnkNumberOfImagePages,al
-fail_vesa_get_video_mode:
+	mov	ah,al
+	mov	es: word ptr [di].ModeInfoBlock.BnkNumberOfImagePages,ax
+mode_info_exit:
 	popad
-fail_info_vesa_mode:
+mode_info_iret:
 	iret
-continue_int_10_6:
-	cmp	ax,(VESA_ID SHL 8h) + VESA_FUNC_GET_INFO
-	jne	go_int_10
-	pushf
-	call 	cs: dword ptr [old_int_10_off]
+
+;#############################################################################
+;
+;	4F02h: open a VBE mode
+;
+;	The mode is handled by NEWAX when window A can be read and written, is 64 KiB long and
+;	moves in 64 KiB steps, and the mode is planar, packed pixel or direct color with
+;	8 to 32 bits per pixel. Unless the application asked to preserve the video memory, the
+;	video pages of the mode are cleared through window A (see Clear_Video_Memory), also
+;	when the mode is open in linear form.
+;
+;#############################################################################
+
+vbe_set_mode:
+	pushad
+	push	ds
+	push	es
+	mov	bp,sp
+	call	Call_Old_Int_10
+	mov	ss: word ptr [bp + MODE_FRAME_AX],ax
 	cmp	ax,VESA_ID
-	jne	exit_vesa_get_info
-	test	cs: byte ptr [status_flag_0_tsr],NEWAX_FORCE_VESA_MEMORY_TSR
-	je	test_vesa_2_mode
-	push	cs: word ptr [vesa_memory]
-	pop	es: word ptr [di].VbeInfoBlock.TotalMemory
-test_vesa_2_mode:
-	test	cs: byte ptr [status_flag_0_tsr],NEWAX_VESA2_FLAG_TSR
-	je	exit_vesa_get_info
-	mov	es: word ptr [di].VbeInfoBlock.VbeVersion,VESA_2
-exit_vesa_get_info:
+	jne	set_mode_exit
+	push	cs
+	pop	ds
+	push	cs
+	pop	es
+	cld
+	mov	ax,(VESA_ID SHL 8h) + VESA_FUNC_GET_VIDEO_MODE_INFO
+	mov	cx,ss: word ptr [bp + MODE_FRAME_BX]
+	and	ch,HIGH VESA_MAX_MODE
+	mov	di,NEWAX_MODE_INFO
+	pushf
+	push	cs
+	call	vbe_mode_info
+	mov	ds: word ptr [NEWAX_MODE_INFO].ModeInfoBlock.BankCount,0h
+	cmp	ax,VESA_ID
+	jne	set_mode_reset
+	mov	al,ds: byte ptr [di].ModeInfoBlock.WinAAttributes
+	and	al,VESA_WINDOW_READABLE OR VESA_WINDOW_WRITEABLE
+	cmp	al,VESA_WINDOW_READABLE OR VESA_WINDOW_WRITEABLE
+	jne	set_mode_reset
+	cmp	ds: dword ptr [di].ModeInfoBlock.WinGranularity,VESA_WINDOW_64KB
+	jne	set_mode_reset
+	xor	cl,cl
+	mov	al,ds: byte ptr [di].ModeInfoBlock.MemoryModel
+	cmp	al,VESA_PLANAR
+	je	set_mode_classified
+	cmp	al,VESA_PACKED
+	je	set_mode_pixel_size
+	cmp	al,VESA_DIRECT_COLOR
+	jne	set_mode_reset
+set_mode_pixel_size:
+	mov	cl,ds: byte ptr [di].ModeInfoBlock.BitsPerPixel
+	sub	cl,VESA_MIN_BITS_PER_PIXEL
+	cmp	cl,VESA_MAX_BITS_PER_PIXEL - VESA_MIN_BITS_PER_PIXEL
+	ja	set_mode_reset
+	add	cl,VESA_MIN_BITS_PER_PIXEL + 7h
+	shr	cl,3h
+set_mode_classified:
+	mov	ds: byte ptr [NEWAX_MODE_INFO].ModeInfoBlock.BytesPerPixel,cl
+	xor	eax,eax
+	mov	ds: dword ptr [NEWAX_MODE_INFO].ModeInfoBlock.StartX,eax
+	cmp	ax,ds: word ptr [NEWAX_MODE_INFO].ModeInfoBlock.BytesPerScanLine
+	je	set_mode_reset
+	cmp	ax,ds: word ptr [NEWAX_MODE_INFO].ModeInfoBlock.YResolution
+	je	set_mode_reset
+	mov	ax,ds: word ptr [vesa_memory]
+	test	cl,cl
+	jne	set_mode_banks
+	shr	ax,VGA_PLANAR_PLANE_SHIFT
+set_mode_banks:
+	mov	ds: word ptr [NEWAX_MODE_INFO].ModeInfoBlock.BankCount,ax
+	test	ss: byte ptr [bp + MODE_FRAME_BX + 1h],VESA_OPEN_CLEAR_FLAG
+	jne	set_mode_reset
+	call	Clear_Video_Memory
+set_mode_reset:
+	call	Reset_Nvidia_Start_Address
+set_mode_exit:
+	pop	es
+	pop	ds
+	popad
 	iret
-go_int_10:
-	jmp 	cs: dword ptr [old_int_10_off]
 
-;#INPUT#######################################################################
+;#############################################################################
 ;
-;	CX = Offset registers
-;
-;#OUTPUT######################################################################
-;
-;	NONE
-;
-;#COMMENT#####################################################################
-;
-;	Set Nvidia complete offset registers
+;	Subroutines of the resident part
 ;
 ;#############################################################################
 
-Set_Nvidia_Complete_Offset	proc	near
+;#INPUT#######################################################################
+;
+;	BP = Stack frame of the 4F02h handler
+;	DS = ES = CS, DF = 0
+;	NEWAX_MODE_INFO = Information of the mode, with the corrected number of image pages
+;
+;#OUTPUT######################################################################
+;
+;	EAX, EBP, ECX, EDX, SI, DI, ES = Changed
+;
+;#COMMENT#####################################################################
+;
+;	Clear the video pages of the mode (see Clear_Banks, that follows). A linear mode is cleared
+;	through window A when the test made at installation showed that the window works with
+;	a linear mode open (linear_bank_ok). Otherwise the mode is opened as banked, cleared
+;	and opened again as linear.
+;
+;#############################################################################
 
-	call	Get_CRTC_Port
-	call	Unlock_Nvidia_Extended_Registers
-	mov	al,VGA_CRTC_OFFSET
-	out	dx,al
-	inc	dx
-	mov	al,cl
-	out	dx,al
-	dec	dx
-	mov	al,NVIDIA_EXTENDED_OFFSET
-	out	dx,al
-	inc	dx
-	mov	al,ch
-	out	dx,al
-	dec	dx
-	ret
-	                  	
-Set_Nvidia_Complete_Offset	endp
+Clear_Video_Memory	proc	near
+
+	sti
+	test	ss: byte ptr [bp + MODE_FRAME_BX + 1h],VESA_OPEN_LINEAR_FLAG
+	je	clear_current_mode
+	cmp	ds: byte ptr [linear_bank_ok],NEWAX_LINEAR_BANK_FAIL
+	jne	clear_current_mode
+	mov	bx,ss: word ptr [bp + MODE_FRAME_BX]
+	and	bh,NOT VESA_OPEN_LINEAR_FLAG
+	call	Set_Caller_Mode
+	push	bp
+	call	Clear_Banks
+	pop	bp
+	mov	bx,ss: word ptr [bp + MODE_FRAME_BX]
+	jmp	Set_Caller_Mode
+clear_current_mode:
+
+Clear_Video_Memory	endp
+
+;#INPUT#######################################################################
+;
+;	DS = ES = CS, DF = 0
+;	NEWAX_MODE_INFO = Information of the mode, with the corrected number of image pages
+;
+;#OUTPUT######################################################################
+;
+;	EAX, EBP, ECX, EDX, SI, DI, ES = Changed
+;
+;#COMMENT#####################################################################
+;
+;	Clear the video pages of the mode through window A and select bank 0 again. The
+;	number of pages is the one that 4F01h reports (at most VESA_MAX_PAGE_AVAILABLE, one
+;	with /1), each page is BytesPerScanLine * YResolution bytes long (in each plane for the
+;	planar modes), and the banks of the video memory are not exceeded. The last bank is
+;	cleared up to the end of the last page only. Set_Bank follows and ends the procedure.
+;
+;#############################################################################
+
+Clear_Banks	proc	near
+
+	mov	ax,ds: word ptr [NEWAX_MODE_INFO].ModeInfoBlock.BytesPerScanLine
+	mul	ds: word ptr [NEWAX_MODE_INFO].ModeInfoBlock.YResolution
+	push	dx
+	push	ax
+	pop	ebp
+	movzx	ecx,ds: byte ptr [NEWAX_MODE_INFO].ModeInfoBlock.NumberOfImagePages
+	inc	ecx
+	imul	ebp,ecx
+	mov	es,ds: word ptr [NEWAX_MODE_INFO].ModeInfoBlock.WinASegment
+	xor	si,si
+clear_next_bank:
+	cmp	si,ds: word ptr [NEWAX_MODE_INFO].ModeInfoBlock.BankCount
+	jae	exit_clear_memory
+	mov	dx,si
+	call	Set_Bank
+	mov	cx,HW_SEGMENT_SIZE SHR HW_DWORD_SHIFT
+	cmp	ebp,HW_SEGMENT_SIZE
+	jae	clear_whole_bank
+	lea	ecx,[ebp + (1h SHL HW_DWORD_SHIFT) - 1h]
+	shr	ecx,HW_DWORD_SHIFT
+clear_whole_bank:
+	xor	eax,eax
+	xor	di,di
+	rep	stosd
+	inc	si
+	sub	ebp,HW_SEGMENT_SIZE
+	ja	clear_next_bank
+exit_clear_memory:
+	xor	dx,dx
+
+Clear_Banks	endp
+
+;#INPUT#######################################################################
+;
+;	DX = Bank
+;
+;#OUTPUT######################################################################
+;
+;	AX, BX = Changed
+;
+;#COMMENT#####################################################################
+;
+;	Select a bank of window A through the previous INT 10h handler (Call_Old_Int_10 follows)
+;
+;#############################################################################
+
+Set_Bank	proc	near
+
+	mov	ax,(VESA_ID SHL 8h) + VESA_FUNC_SET_BANK
+	xor	bx,bx
+
+Set_Bank	endp
 
 ;#INPUT#######################################################################
 ;
@@ -587,83 +617,88 @@ Set_Nvidia_Complete_Offset	endp
 ;
 ;#OUTPUT######################################################################
 ;
-;	NONE
+;	Same as the called function
 ;
 ;#COMMENT#####################################################################
 ;
-;	Reset Nvidia extended start address
+;	Call the previous INT 10h handler as an interrupt, with the registers of the caller:
+;	its IRET returns here
 ;
 ;#############################################################################
 
-Reset_Nvidia_Start_Address	proc	near
+Call_Old_Int_10	proc	near
 
-	call	Get_CRTC_Port
-	xor	cx,cx
-	call	Set_Nvidia_Extended_Start_Address
+	pushf
+	call	cs: dword ptr [old_int_10]
 	ret
 
-Reset_Nvidia_Start_Address	endp
+Call_Old_Int_10	endp
 
 ;#INPUT#######################################################################
 ;
-;	DX = CRTC port
+;	BX = VBE mode, BP = Stack frame of the 4F02h handler
 ;
 ;#OUTPUT######################################################################
 ;
-;	NONE
+;	AX, ES, DI = Changed
 ;
 ;#COMMENT#####################################################################
 ;
-;	Unlock Nvidia extended registers
+;	Open a VBE mode again with the ES:DI that the application passed, which are
+;	needed when the mode asks for CRTC parameters
 ;
 ;#############################################################################
 
-Unlock_Nvidia_Extended_Registers	proc	near
+Set_Caller_Mode	proc	near
 
-	mov	al,NVIDIA_CRTC_UNLOCK_REG
-	out	dx,al
-	inc	dx
-	mov	al,NVIDIA_CRTC_UNLOCK_VALUE
-	out	dx,al
-	dec	dx
-	ret
+	mov	ax,(VESA_ID SHL 8h) + VESA_FUNC_OPEN_VIDEO_MODE
+	mov	es,ss: word ptr [bp + MODE_FRAME_ES]
+	mov	di,ss: word ptr [bp + MODE_FRAME_DI]
+	jmp	Call_Old_Int_10
 
-Unlock_Nvidia_Extended_Registers	endp
+Set_Caller_Mode	endp
 
 ;#INPUT#######################################################################
 ;
-;	CX = Nvidia Extended start address
-;	DX = CRTC port
+;	EDI = Bytes per scan line (at most 0FFFFh), ESI = Bytes per pixel (0 = planar)
 ;
 ;#OUTPUT######################################################################
 ;
-;	NONE
+;	EAX = Pixels per scan line, EDX = Scan lines that fit in the video memory
 ;
 ;#COMMENT#####################################################################
 ;
-;	Set Nvidia extended start address
+;	Describe a scan line length. A planar line uses the same number of bytes in each
+;	of the four planes
 ;
 ;#############################################################################
 
-Set_Nvidia_Extended_Start_Address	proc	near
+Scanline_Info	proc	near
 
-	call	Unlock_Nvidia_Extended_Registers
-	mov	al,NVIDIA_LOW_START_ADDRESS
-	out	dx,al
-	inc	dx
-	mov	al,cl
-	out	dx,al
-	dec	dx
-	mov	al,NVIDIA_HIGH_START_ADDRESS
-	out	dx,al
-	inc	dx
-	mov	al,ch
-	and	al,NVIDIA_MASK_HIGH_ADDRESS
-	out	dx,al
-	dec	dx
+	mov	eax,edi
+	mov	ecx,edi
+	test	si,si
+	je	scanline_info_planar
+	cdq
+	div	esi
+	jmp	scanline_info_lines
+scanline_info_planar:
+	shl	eax,VGA_ALIGN_PLANAR_MODE
+	shl	ecx,VGA_PLANAR_PLANE_SHIFT
+scanline_info_lines:
+	push	eax
+	mov	eax,ds: dword ptr [video_bytes]
+	xor	edx,edx
+	div	ecx
+	cmp	eax,VESA_MAX_PIXELS
+	jbe	scanline_info_valid_lines
+	mov	ax,VESA_MAX_PIXELS
+scanline_info_valid_lines:
+	xchg	eax,edx
+	pop	eax
 	ret
 
-Set_Nvidia_Extended_Start_Address	endp
+Scanline_Info	endp
 
 ;#INPUT#######################################################################
 ;
@@ -683,490 +718,501 @@ Get_CRTC_Port	proc	near
 
 	mov	dx,VGA_READ_MISCELLANEOUS_REG
 	in	al,dx
-	and	al,VGA_CRTC_ADDRESS
-	shl	al,VGA_CRTC_ADDRESS_SHIFT
-	mov	dx,VGA_CRTC_MONO
-	add	dl,al
+	mov	dl,LOW VGA_CRTC_COLOR
+	test	al,VGA_CRTC_ADDRESS
+	jne	crtc_port_ready
+	mov	dl,LOW VGA_CRTC_MONO
+crtc_port_ready:
 	ret
 
 Get_CRTC_Port	endp
 
-old_int_10_off:
-	DW	?
-old_int_10_seg:
-	DW	?
-new_int_10_off:
-	DW	?
-new_int_10_seg:
-	DW	?
-start_x:
-	DW	?
-start_y:
-	DW	?
-shift_mode_size:
-	DW	?
-vesa_memory:
-	DW	?
-vesa_mode:
-	DW	?
-byte_per_scanline:
-	DW	?
-pixel_per_scanline:
-	DW	?
-max_scanline:
-	DW	?
-x_res:
-	DW	?
-y_res:
-	DW	?
-status_flag_0_tsr:
-	DB	0h
-vesa_buffer_func_1:
-	ModeInfoBlock <>
-install:
+;#INPUT#######################################################################
+;
+;	NONE
+;
+;#OUTPUT######################################################################
+;
+;	AX, CX, DX = Changed
+;
+;#COMMENT#####################################################################
+;
+;	Reset Nvidia extended start address
+;
+;#############################################################################
+
+Reset_Nvidia_Start_Address	proc	near
+
+	call	Get_CRTC_Port
+	xor	cx,cx
+
+Reset_Nvidia_Start_Address	endp
+
+;#INPUT#######################################################################
+;
+;	CX = Nvidia Extended start address
+;	DX = CRTC port
+;
+;#OUTPUT######################################################################
+;
+;	AX = Changed
+;
+;#COMMENT#####################################################################
+;
+;	Set Nvidia extended start address. The extended registers are unlocked first and
+;	left unlocked
+;
+;#############################################################################
+
+Set_Nvidia_Extended_Start_Address	proc	near
+
+	mov	ax,(NVIDIA_CRTC_UNLOCK_VALUE SHL 8h) + NVIDIA_CRTC_UNLOCK_REG
+	out	dx,ax
+	mov	al,NVIDIA_LOW_START_ADDRESS
+	mov	ah,cl
+	out	dx,ax
+	mov	al,NVIDIA_HIGH_START_ADDRESS
+	mov	ah,ch
+	and	ah,NVIDIA_MASK_HIGH_ADDRESS
+	out	dx,ax
+	ret
+
+Set_Nvidia_Extended_Start_Address	endp
+
+;	Resident data. The state of the open VBE mode is in the mode information buffer (see STRUCT.INC)
+
+old_int_10	DD	0h
+video_bytes	DW	0h			; the video memory in bytes is the doubleword at video_bytes:
+vesa_memory	DW	?			; the low word is 0 and the high word counts the 64 KiB blocks
+status_flag	DB	0h
+linear_bank_ok	DB	NEWAX_LINEAR_BANK_FAIL
+
+;	Work area of the installer. It takes no room in the file:
+;	- the variables that are written before they are read live in the FCB area of the PSP,
+;	  which the installer does not use (it becomes the mode information buffer later)
+;	- the variables that must start at zero share the 4 bytes of old_int_10, which are
+;	  zero in the file and receive the INT 10h vector only at the very end of the
+;	  installation, after the last use of those variables
+
+status_flag_0	EQU	old_int_10			; DB
+switches	EQU	old_int_10 + 1h		; DW (the toggles in the low byte, F U S M in the high byte)
+switches_high	EQU	switches + 1h		; DB
+old_int_10_segment	EQU	old_int_10 + 2h	; DW
+pci_version	EQU	DOS_OFFSET_FCB1		; DW
+pci_mechanism	EQU	pci_version + 2h		; DB (hardware mechanism of the PCI BIOS: bit 0 = mechanism 1, bit 1 = mechanism 2)
+pci_bus		EQU	pci_mechanism + 1h		; DB
+pci_location	EQU	pci_bus + 1h			; DW (bus in the high byte)
+pci_location_bus	EQU	pci_location + 1h	; DB
+pci_multi	EQU	pci_location + 2h		; DB
+nvidia_device_id	EQU	pci_multi + 1h		; DW
+nvidia_subsys_id	EQU	nvidia_device_id + 2h	; DD
+nvidia_subsys_id_high	EQU	nvidia_subsys_id + 2h	; DW
+nvidia_revision	EQU	nvidia_subsys_id + 4h	; DB
+
+;#############################################################################
+;
+;	Installation, command line and status (not resident)
+;
+;	The first checks run on any processor, so they use only 8086 instructions
+;	and short jumps.
+;
+;#############################################################################
+
+resident_end:
+exit_with_message:
 	mov	ah,DOS_FUNC_DISPLAY_STRING
-	mov	dx,OFFSET dos_message_00
-	int	DOS_INTERRUPT
-	mov	ds: word ptr [dos_message_pointer],OFFSET dos_message_01
-	mov	ax,(DOS_FUNC_GET_VERSION_NUMBER SHL 8h) + DOS_VerOrOEMFlag
-	int	DOS_INTERRUPT
-	cmp	al,DOS_VERSION_MIN
-	jb	exit_with_print
-	mov	ds: word ptr [dos_message_pointer],OFFSET dos_message_02
-	mov	cx,HW_END_SEGMENT
-	rep	lods	es: byte ptr [si]
-	jcxz	pass_386_mode
-exit_with_print:
-	mov	ah,DOS_FUNC_DISPLAY_STRING
-	mov	dx,ds: word ptr [dos_message_pointer]
 	int	DOS_INTERRUPT
 exit_newax:
 	mov	ax,(DOS_FUNC_END_PROGRAM SHL 8h) + DOS_ReturnValue
 	int	DOS_INTERRUPT
-pass_386_mode:
+
+install:
+	mov	dx,OFFSET dos_message_00
+	call	Print_String
+	mov	ax,(DOS_FUNC_GET_VERSION_NUMBER SHL 8h) + DOS_VerOrOEMFlag
+	int	DOS_INTERRUPT
+	cmp	al,DOS_VERSION_MIN
+	mov	dx,OFFSET dos_message_01
+	jb	exit_with_message
+	mov	dx,OFFSET dos_message_02
 	mov	al,HW_TEST_SHIFT_VAL
 	mov	cl,HW_TEST_SHIFT
 	shl	al,cl
 	or	al,al
-	je	exit_with_print
+	je	exit_with_message
 	push	sp
 	pop	ax
 	cmp	ax,sp
-	jne	exit_with_print
+	jne	exit_with_message
 	pushf
-	pop	ax
+	pop	bx
+	mov	ax,bx
 	or	ah,HW_FLAG_ID
 	push	ax
 	popf
 	pushf
 	pop	ax
+	push	bx
+	popf
 	test	ah,HW_FLAG_ID
-	je	exit_with_print
-	mov	si,OFFSET void_buffer
-	call	Get_Args
+	je	exit_with_message
+
+;	From here on the processor is a 80386 or above.
+;	Split the command line into words (blanks and tabs separate them).
+
+	mov	si,DOS_OFFSET_INIT_ARGS
+	movzx	bx,ds: byte ptr [DOS_OFFSET_COMMAND_TAIL]
+	mov	ds: byte ptr [bx + si],DOS_CARRIAGE_RETURN
+	mov	di,OFFSET end_of_image
+	xor	bx,bx
+split_next:
 	lodsb
-	or	al,al
-	je	go_install
-	cmp	al,NEWAX_ONE_ARGS
-	jne	next_args
-	or	ds: byte ptr [status_flag_0],NEWAX_SINGLE_ARG_FLAG
-next_args:
-	mov	ds: word ptr [dos_message_pointer],OFFSET dos_message_05
+	cmp	al,DOS_CARRIAGE_RETURN
+	je	split_done
+	cmp	al,' '
+	jbe	split_next
+	lea	ax,[si - 1h]
+	stosw
+	inc	bx
+split_word:
+	lodsb
+	cmp	al,' '
+	ja	split_word
+	mov	ds: byte ptr [si - 1h],NEWAX_STRING_TERMINATOR
+	cmp	al,DOS_CARRIAGE_RETURN
+	jne	split_next
+split_done:
+	mov	cx,bx
+	mov	dx,OFFSET dos_message_05
+	mov	si,OFFSET end_of_image
+	test	cx,cx
+	je	args_done
+next_arg:
 	lodsw
 	xchg	ax,di
 	mov	ax,ds: word ptr [di]
-	cmp	ax,'M/'
-	je	set_mem_vesa
-	cmp	ax,'m/'
-	jne	test_next_arg_0
-set_mem_vesa:
-	cmp	ds: byte ptr [di + SIZEOF WORD],':'
-	jne	exit_with_print
-	mov	bx,SIZEOF WORD + SIZEOF BYTE
-	xor	edx,edx
-loop_asci2dec:
-	movzx	eax,ds: byte ptr [bx + di]
-	or	al,al
-	je	end_loop_asci2dec
-	cmp	al,'0'
-	jb	exit_with_print
-	cmp	al,'9'
-	ja	exit_with_print
-	sub	al,'0'
-	imul	edx,TEN_DIGIT
-	add	edx,eax
-	inc	bx
-	cmp	bl,7h + SIZEOF WORD + SIZEOF BYTE
-	je	exit_with_print
-	jmp	loop_asci2dec
-end_loop_asci2dec:
-	mov	ds: word ptr [dos_message_pointer],OFFSET dos_message_35
-	shr	edx,6h
-	cmp	dx,VESA_MIN_MEM
-	jb	exit_with_print
-	cmp	dx,VESA_MAX_MEM
-	ja	exit_with_print
-	mov	ds: word ptr [vesa_memory],dx
-	or	ds: byte ptr [status_flag_1],NEWAX_FORCE_VESA_MEMORY
-	jmp	dec_next_args
-test_next_arg_0:
-	cmp	ds: byte ptr [di + SIZEOF WORD],NEWAX_STRING_TERMINATOR
-	jne	exit_with_print
-	cmp	ax,'1/'
-	jne	test_next_arg_1
-	test	ds: byte ptr [status_flag_0],NEWAX_ONE_PAGE_FLAG
-	jne	exit_with_print
-	or	ds: byte ptr [status_flag_0],NEWAX_ONE_PAGE_FLAG
-	jmp	dec_next_args
-test_next_arg_1:
-	cmp	ax,'2/'
-	jne	test_next_arg_2
-	test	ds: byte ptr [status_flag_0],NEWAX_VESA2_FLAG
-	jne	exit_with_print
-	or	ds: byte ptr [status_flag_0],NEWAX_VESA2_FLAG
-	jmp	dec_next_args
-test_next_arg_2:
+	cmp	al,'/'
+	jne	exit_with_message
+	cmp	ah,'a'
+	jb	arg_switch
 	and	ah,NEWAX_UPPER_CASE
-	cmp	ax,'V/'
-	jne	test_vbepmi_arg
-	test	ds: byte ptr [status_flag_1],NEWAX_VSYNC_OFF_FLAG
-	jne	exit_with_print
-	or	ds: byte ptr [status_flag_1],NEWAX_VSYNC_OFF_FLAG
-	jmp	dec_next_args
-test_vbepmi_arg:
+arg_switch:
+	cmp	ah,'M'
+	je	arg_memory
+	cmp	ds: byte ptr [di + 2h],NEWAX_STRING_TERMINATOR
+	jne	exit_with_message
+	mov	bx,OFFSET switch_table
+find_switch:
+	cmp	ds: byte ptr [bx],NEWAX_STRING_TERMINATOR
+	je	exit_with_message
+	cmp	ah,ds: byte ptr [bx]
+	je	found_switch
+	add	bx,3h
+	jmp	find_switch
+found_switch:
+	mov	ax,ds: word ptr [bx + 1h]
+set_switch:
+	test	ds: word ptr [switches],ax
+	jne	exit_with_message
+	or	ds: word ptr [switches],ax
+	dec	cx
+	jne	next_arg
+	jmp	args_done
 
-	cmp	ax,'P/'
-	jne	test_next_arg_3
-	test	ds: byte ptr [status_flag_0],NEWAX_VBEPMI_FLAG
-	jne	exit_with_print
-	or	ds: byte ptr [status_flag_0],NEWAX_VBEPMI_FLAG
-	jmp	dec_next_args
-test_next_arg_3:
-	cmp	ax,'U/'
-	jne	test_next_arg_4
-	test	ds: byte ptr [status_flag_0],NEWAX_SINGLE_ARG_FLAG
-	je	exit_with_print
-	mov	ds: word ptr [dos_message_pointer],OFFSET dos_message_06
+;	/M:mmmmmm - at most 6 digits, from VESA_MIN_MEM_KIB to VESA_MAX_MEM_KIB
+
+arg_memory:
+	cmp	ds: byte ptr [di + 2h],':'
+	jne	exit_with_message
+	add	di,3h
+	xor	ebp,ebp
+	mov	bl,NEWAX_MEMORY_DIGITS
+memory_digit:
+	movzx	eax,ds: byte ptr [di]
+	inc	di
+	test	al,al
+	je	memory_end
+	sub	al,'0'
+	cmp	al,9h
+	ja	exit_with_message
+	imul	ebp,ebp,10
+	add	ebp,eax
+	dec	bl
+	jne	memory_digit
+	cmp	ds: byte ptr [di],NEWAX_STRING_TERMINATOR
+	jne	exit_with_message
+memory_end:
+	mov	dx,OFFSET dos_message_35
+	cmp	ebp,VESA_MIN_MEM_KIB
+	jb	exit_with_message
+	cmp	ebp,VESA_MAX_MEM_KIB
+	ja	exit_with_message
+	shr	ebp,NEWAX_MEMORY_SHIFT
+	mov	ds: word ptr [vesa_memory],bp
+	mov	dx,OFFSET dos_message_05
+	mov	ax,NEWAX_SWITCH_M
+	jmp	set_switch
+
+;	/U and /S must be the only switch
+
+args_done:
+	mov	ax,ds: word ptr [switches]
+	test	ax,NEWAX_SWITCH_U OR NEWAX_SWITCH_S
+	je	args_checked
+	cmp	ax,NEWAX_SWITCH_U
+	je	uninstall
+	cmp	ax,NEWAX_SWITCH_S
+	je	show_status
+	jmp	exit_with_message
+args_checked:
 	call	Check_NEWAX_Install
-	cmp	ax,VESA_ID
-	jne	exit_with_print
-	mov	ds: word ptr [dos_message_pointer],OFFSET dos_message_13
-	push	BIOS_INTERRUPT_SEGMENT
-	pop	fs
-	mov	eax,fs: dword ptr [VIDEO_INTERRUPT * SIZEOF DWORD]
-	cmp	eax,es: dword ptr [new_int_10_off]
-	jne	exit_with_print
-	lds	dx,es: dword ptr [old_int_10_off]
-	mov	ax,(DOS_FUNC_SET_INTERRUPT_VECTOR SHL 8h) + VIDEO_INTERRUPT
-	int	DOS_INTERRUPT
-	push	cs
-	pop	ds
-	mov	ah,DOS_FUNC_FREE_MEMORY
-	int	DOS_INTERRUPT
-	jc	exit_with_print
-	mov	ds: word ptr [dos_message_pointer],OFFSET dos_message_14
-	jmp	exit_with_print
-test_next_arg_4:
-	cmp	ax,'S/'
-	jne	test_next_arg_5
-	test	ds: byte ptr [status_flag_0],NEWAX_SINGLE_ARG_FLAG
-	je	exit_with_print
-	call	Check_VESA_Override_Function
-	call	Found_NVIDIA_Card
-	jnc	continue_status_1
-	call	Check_NEWAX_Install
-	cmp	ax,VESA_ID
-	jne	exit_with_print
-entry_force_1:
-	mov	ah,DOS_FUNC_DISPLAY_STRING
-	mov	dx,OFFSET dos_message_36
-	int	DOS_INTERRUPT
-	jmp	entry_for_force_switch
-continue_status_1:
-	call	Check_NEWAX_Install
-	cmp	ax,VESA_ID
-	jne	continue_status_2
-	test	ds: byte ptr [status_flag_0],NEWAX_NVIDIA_DETECTED_PRIMARY
-	je	entry_force_1
-continue_status_2:
-	mov	ax,ds: word ptr [pci_version]
-	shr	ax,HW_16BIT_HIGH
-	mov	cx,1h
-	mov	si,OFFSET dos_message_15 + 0Dh
-	call	Write_Integer_Number16
-	mov	ax,ds: word ptr [pci_version]
-	shr	ax,(HW_16BIT_HIGH SHR 1h)
-	and	ax,(1h SHL (HW_16BIT_HIGH SHR 1h)) - 1h
-	mov	si,OFFSET dos_message_15 + 0Fh
-	call	Write_Integer_Number16
-	mov	ah,DOS_FUNC_DISPLAY_STRING
-	mov	dx,OFFSET dos_message_15
-	int	DOS_INTERRUPT
-	movzx	ax,ds: byte ptr [pci_spec]
-	mov	si,OFFSET dos_message_16 + 15h
-	mov	cx,3h
-	call	Write_Integer_Number16
-	mov	ah,DOS_FUNC_DISPLAY_STRING
-	mov	dx,OFFSET dos_message_16
-	int	DOS_INTERRUPT
-	movzx	ax,ds: byte ptr [pci_buses]
-	mov	si,OFFSET dos_message_17 + 0Dh
-	mov	cx,3h
-	call	Write_Integer_Number16
-	mov	ah,DOS_FUNC_DISPLAY_STRING
-	mov	dx,OFFSET dos_message_17
-	int	DOS_INTERRUPT
-entry_for_force_switch:
-	mov	ah,DOS_FUNC_DISPLAY_STRING
-	mov	dx,OFFSET dos_message_18
-	int	DOS_INTERRUPT
-	mov	dx,OFFSET dos_message_20
-	test	ds: byte ptr [status_flag_0],NEWAX_VESA_SCANLINE
-	jne	no_scan_line
-	mov	dx,OFFSET dos_message_21
-no_scan_line:
-	mov	ah,DOS_FUNC_DISPLAY_STRING
-	int	DOS_INTERRUPT
-	mov	dx,OFFSET dos_message_19
-	int	DOS_INTERRUPT
-	mov	dx,OFFSET dos_message_20
-	test	ds: byte ptr [status_flag_0],NEWAX_VESA_START_ADDRESS
-	jne	no_start_address
-	mov	dx,OFFSET dos_message_21
-no_start_address:
-	mov	ah,DOS_FUNC_DISPLAY_STRING
-	int	DOS_INTERRUPT
-	call	Check_NEWAX_Install
-	cmp	ax,VESA_ID
-	jne	continue_status_3
-	test	ds: byte ptr [status_flag_0],NEWAX_NVIDIA_DETECTED_PRIMARY
-	je	entry_force_2
-continue_status_3:
-	call	Write_Nvidia_Detect
-	je	exit_newax
-	call	Detect_Supported_Nvidia
-	mov	si,OFFSET dos_message_26 + 10h
-	mov	ax,ds: word ptr [nvidia_device_id]
-	mov	cx,4h
-	call	Write_Hex_Number	
-	mov	si,OFFSET dos_message_26 + 1Fh
-	mov	al,ds: byte ptr [nvidia_revision]
-	mov	cx,2h
-	call	Write_Hex_Number
-	mov	si,OFFSET dos_message_26 + 31h
-	mov	ax,ds: word ptr [nvidia_subsys_id]
-	mov	cx,4h
-	call	Write_Hex_Number	
-	mov	si,OFFSET dos_message_26 + 36h
-	mov	ax,ds: word ptr [nvidia_subsys_id + 2h]
-	mov	cx,4h
-	call	Write_Hex_Number	
-	mov	dx,OFFSET dos_message_26
-	mov	ah,DOS_FUNC_DISPLAY_STRING
-	int	DOS_INTERRUPT
-	mov	si,OFFSET dos_message_28 + 0Eh
-	movzx	ax,ds: byte ptr [bus_number]
-	mov	cx,3h
-	call	Write_Integer_Number16
-	mov	si,OFFSET dos_message_28 + 1Bh
-	movzx	ax,ds: byte ptr [devfun_number]
-	shr	al,3h
-	mov	cx,2h
-	call	Write_Integer_Number16
-	mov	si,OFFSET dos_message_28 + 28h
-	movzx	ax,ds: byte ptr [devfun_number]
-	and	al,7h
-	mov	cx,1h
-	call	Write_Integer_Number16
-	mov	dx,OFFSET dos_message_28
-	mov	ah,DOS_FUNC_DISPLAY_STRING
-	int	DOS_INTERRUPT
-entry_force_2:
-	mov	dx,OFFSET dos_message_29
-	mov	ah,DOS_FUNC_DISPLAY_STRING
-	int	DOS_INTERRUPT
-	call	Check_NEWAX_Install
-	mov	dx,OFFSET dos_message_31
-	cmp	ax,VESA_ID
-	jne	newax_not_installed
-	mov	dx,OFFSET dos_message_30
-newax_not_installed:
-	mov	ah,DOS_FUNC_DISPLAY_STRING
-	int	DOS_INTERRUPT
-	cmp	dx,OFFSET dos_message_31
-	je	exit_newax
-	mov	al,1h
-	mov	si,OFFSET flag_dos_message
-next_status_flag:
-	mov	dx,ds: word ptr [si]
-	test	es: byte ptr [status_flag_0_tsr],al
-	jne	no_flag_status
-	mov	dx,ds: word ptr [si + SIZEOF WORD]
-no_flag_status:
-	push	ax
-	mov	ah,DOS_FUNC_DISPLAY_STRING
-	int	DOS_INTERRUPT
-	pop	ax
-	add	si,SIZEOF DWORD
-	add	al,al
-	cmp	al,NEWAX_LAST_FLAG
-	jne	next_status_flag
-	mov	dx,OFFSET dos_message_37
-	test	es: byte ptr [status_flag_0_tsr],NEWAX_VSYNC_OFF_FLAG_TSR
-	jne	vsync_forced_to_off_1
-	mov	dx,OFFSET dos_message_38
-vsync_forced_to_off_1:
-	mov	ah,DOS_FUNC_DISPLAY_STRING
-	int	DOS_INTERRUPT
-test_status_vesa_memory:
-	test	es: byte ptr [status_flag_0_tsr],NEWAX_FORCE_VESA_MEMORY_TSR
-	je	exit_newax
-	mov	si,OFFSET dos_message_34 + 1Ch
-	movzx	eax,es: word ptr [vesa_memory]
-	shl	eax,6h
-	mov	cx,6h
-	call	Write_Integer_Number32
-	mov	ah,DOS_FUNC_DISPLAY_STRING
-	mov	dx,OFFSET dos_message_34
-	int	DOS_INTERRUPT
-	jmp	exit_newax
-test_next_arg_5:
-	cmp	ax,'F/'
-	jne	exit_with_print
-	mov	ds: word ptr [dos_message_pointer],OFFSET dos_message_04
-	call	Check_NEWAX_Install
-	cmp	ax,VESA_ID
-	je	exit_with_print
-	or	ds: byte ptr [status_flag_1],NEWAX_FORCE_INSTALL
-dec_next_args:
-	dec	ds: byte ptr [void_buffer]
-	jne	next_args
-	call	Check_NEWAX_Install
-	cmp	ax,VESA_ID
 	jne	go_install
-	test	ds: byte ptr [status_flag_1],NEWAX_FORCE_VESA_MEMORY
-	je	no_force_vesa_memory
-	mov	ax,ds: word ptr [vesa_memory]
-	mov	es: word ptr [vesa_memory],ax
-	or	es: byte ptr [status_flag_0_tsr],NEWAX_FORCE_VESA_MEMORY_TSR
-	mov	si,OFFSET dos_message_34 + 1Ch
-	movzx	eax,es: word ptr [vesa_memory]
-	shl	eax,6h
-	mov	cx,6h
-	call	Write_Integer_Number32
-	mov	ah,DOS_FUNC_DISPLAY_STRING
-	mov	dx,OFFSET dos_message_34
-	int	DOS_INTERRUPT
-no_force_vesa_memory:
-	call	Write_NEWAX_Status_Flag
+
+;	NEWAX is resident (ES = its segment): apply the switches to it
+
+	mov	dx,OFFSET dos_message_04
+	mov	ax,ds: word ptr [switches]
+	test	ax,ax
+	je	exit_with_message
+	test	ah,HIGH NEWAX_SWITCH_F
+	jne	exit_with_message
+	call	Apply_Switches
 	jmp	exit_newax
+
 go_install:
-	test	ds: byte ptr [status_flag_1],NEWAX_FORCE_INSTALL
-	jne	force_newax_install
+	test	ds: byte ptr [switches_high],HIGH NEWAX_SWITCH_F
+	jne	install_forced
 	call	Found_NVIDIA_Card
-	jc	exit_with_print
+	jc	exit_with_message
 	call	Write_Nvidia_Detect
 	je	exit_newax
 	call	Detect_Supported_Nvidia
 	jc	exit_newax
-	mov	ds: word ptr [dos_message_pointer],OFFSET dos_message_04
-	call	Check_NEWAX_Install
-	cmp	ax,VESA_ID
-	je	exit_with_print
-force_newax_install:
+install_forced:
+	push	cs
+	pop	es
 	call	Check_VESA_Override_Function
-	test	ds: byte ptr [status_flag_1],NEWAX_FORCE_VESA_MEMORY
-	jne	force_vesa_memory
-	mov	ds: word ptr [dos_message_pointer],OFFSET dos_message_32
+	test	ds: byte ptr [switches_high],HIGH NEWAX_SWITCH_F
+	jne	install_memory
+	call	Write_Nvidia_Detect
+install_memory:
+	test	ds: byte ptr [switches_high],HIGH NEWAX_SWITCH_M
+	jne	install_hook
 	mov	ax,(VESA_ID SHL 8h) + VESA_FUNC_GET_INFO
-	mov	di,OFFSET vesa_buffer_func_0
+	mov	di,OFFSET end_of_image + NEWAX_ARG_POINTERS_SIZE
+	push	cs
+	pop	es
 	int	VIDEO_INTERRUPT
 	cmp	ax,VESA_ID
-	jne	exit_with_print
+	mov	dx,OFFSET dos_message_32
+	jne	exit_with_message
 	mov	ax,ds: word ptr [di].VbeInfoBlock.TotalMemory
 	mov	ds: word ptr [vesa_memory],ax
-	jmp	no_force_vesa_memory_tsr
-force_vesa_memory:
-	mov	si,OFFSET dos_message_34 + 1Ch
-	movzx	eax,ds: word ptr [vesa_memory]
-	shl	eax,6h
-	mov	cx,6h
-	call	Write_Integer_Number32
-	mov	ah,DOS_FUNC_DISPLAY_STRING
-	mov	dx,OFFSET dos_message_34
+install_hook:
+	push	cs
+	pop	es
+	call	Apply_Switches
+	mov	ax,(DOS_FUNC_GET_INTERRUPT_VECTOR SHL 8h) + VIDEO_INTERRUPT
 	int	DOS_INTERRUPT
-	or	ds: byte ptr [status_flag_0_tsr],NEWAX_FORCE_VESA_MEMORY_TSR
-no_force_vesa_memory_tsr:
-	call	Write_NEWAX_Status_Flag
-	push	BIOS_INTERRUPT_SEGMENT
-	pop	fs
-	push	fs: dword ptr [VIDEO_INTERRUPT * SIZEOF DWORD]
-	pop	ds: dword ptr [old_int_10_off]
+	mov	ds: word ptr [old_int_10],bx
+	mov	ds: word ptr [old_int_10_segment],es
 	mov	dx,OFFSET new_int_10
-	mov	ds: word ptr [new_int_10_off],dx
-	mov	ds: word ptr [new_int_10_seg],ds
 	mov	ax,(DOS_FUNC_SET_INTERRUPT_VECTOR SHL 8h) + VIDEO_INTERRUPT
 	int	DOS_INTERRUPT
-	mov	ah,DOS_FUNC_DISPLAY_STRING
 	mov	dx,OFFSET dos_message_33
-	int	DOS_INTERRUPT
+	call	Print_String
 	mov	es,ds: word ptr [DOS_OFFSET_pspEnvironment]
 	mov	ah,DOS_FUNC_FREE_MEMORY
 	int	DOS_INTERRUPT
 	mov	ds: word ptr [DOS_OFFSET_pspEnvironment],DOS_NO_ENVIRONMENT
-	mov 	dx,OFFSET install
+;	No mode of NEWAX is open. BankCount lies in the command tail, which is not needed any more
+	mov	ds: word ptr [NEWAX_MODE_INFO].ModeInfoBlock.BankCount,0h
+	mov	dx,OFFSET resident_end
 	int	DOS_TSR_INTERRUPT
 
+;	/U: the resident copy must still own INT 10h. The memory is released first, so that
+;	nothing changes when DOS refuses.
+
+uninstall:
+	mov	dx,OFFSET dos_message_06
+	call	Check_NEWAX_Install
+	jne	exit_with_message
+	mov	di,es
+	mov	ax,(DOS_FUNC_GET_INTERRUPT_VECTOR SHL 8h) + VIDEO_INTERRUPT
+	int	DOS_INTERRUPT
+	mov	ax,es
+	mov	es,di
+	mov	dx,OFFSET dos_message_13
+	cmp	bx,OFFSET new_int_10
+	jne	exit_with_message
+	cmp	ax,di
+	jne	exit_with_message
+	push	es: dword ptr [old_int_10]
+	mov	ah,DOS_FUNC_FREE_MEMORY
+	int	DOS_INTERRUPT
+	pop	dx
+	pop	ds
+	jc	uninstall_failed
+	mov	ax,(DOS_FUNC_SET_INTERRUPT_VECTOR SHL 8h) + VIDEO_INTERRUPT
+	int	DOS_INTERRUPT
+	push	cs
+	pop	ds
+	mov	dx,OFFSET dos_message_14
+	jmp	exit_with_message
+uninstall_failed:
+	push	cs
+	pop	ds
+	mov	dx,OFFSET dos_message_13
+	jmp	exit_with_message
+
+;	/S
+
+show_status:
+	call	Check_VESA_Override_Function
+	call	Found_NVIDIA_Card
+	jnc	status_pci
+	call	Check_NEWAX_Install
+	jne	exit_with_message
+status_forced:
+	mov	dx,OFFSET dos_message_36
+	call	Print_String
+	jmp	status_functions
+status_pci:
+	call	Check_NEWAX_Install
+	jne	status_pci_info
+	test	ds: byte ptr [status_flag_0],NEWAX_DETECTED_PRIMARY
+	je	status_forced
+status_pci_info:
+	movzx	eax,ds: word ptr [pci_version]
+	shr	eax,HW_16BIT_HIGH
+	mov	cx,1h
+	mov	si,OFFSET dos_message_15 + 0Dh
+	call	Write_Integer_Number
+	movzx	eax,ds: word ptr [pci_version]
+	shr	eax,HW_16BIT_HIGH SHR 1h
+	and	eax,(1h SHL (HW_16BIT_HIGH SHR 1h)) - 1h
+	mov	si,OFFSET dos_message_15 + 0Fh
+	call	Write_Integer_Number
+	mov	dx,OFFSET dos_message_15
+	call	Print_String
+	movzx	eax,ds: byte ptr [pci_mechanism]
+	mov	si,OFFSET dos_message_16 + 11h
+	mov	cx,3h
+	call	Write_Integer_Number
+	mov	dx,OFFSET dos_message_16
+	call	Print_String
+	movzx	eax,ds: byte ptr [pci_bus]
+	inc	eax
+	mov	si,OFFSET dos_message_17 + 0Dh
+	call	Write_Integer_Number
+	mov	dx,OFFSET dos_message_17
+	call	Print_String
+status_functions:
+	mov	dx,OFFSET dos_message_18
+	call	Print_String
+	mov	dx,OFFSET dos_message_20
+	test	es: byte ptr [status_flag],NEWAX_FLAG_SCANLINE_FAIL
+	jne	status_scanline
+	mov	dx,OFFSET dos_message_21
+status_scanline:
+	call	Print_String
+	mov	dx,OFFSET dos_message_19
+	call	Print_String
+	mov	dx,OFFSET dos_message_20
+	test	es: byte ptr [status_flag],NEWAX_FLAG_START_ADDRESS_FAIL
+	jne	status_start_address
+	mov	dx,OFFSET dos_message_21
+status_start_address:
+	call	Print_String
+	mov	dx,OFFSET dos_message_41
+	call	Print_String
+	mov	dx,OFFSET dos_message_20
+	cmp	es: byte ptr [linear_bank_ok],NEWAX_LINEAR_BANK_FAIL
+	je	status_linear_bank
+	mov	dx,OFFSET dos_message_21
+status_linear_bank:
+	call	Print_String
+	call	Check_NEWAX_Install
+	jne	status_card
+	test	ds: byte ptr [status_flag_0],NEWAX_DETECTED_PRIMARY
+	je	status_newax
+status_card:
+	call	Write_Nvidia_Detect
+	je	exit_newax
+	call	Detect_Supported_Nvidia
+	mov	si,OFFSET dos_message_26 + 10h
+	movzx	eax,ds: word ptr [nvidia_device_id]
+	mov	cx,4h
+	call	Write_Hex_Number
+	mov	si,OFFSET dos_message_26 + 1Fh
+	movzx	eax,ds: byte ptr [nvidia_revision]
+	mov	cx,2h
+	call	Write_Hex_Number
+	mov	si,OFFSET dos_message_26 + 31h
+	movzx	eax,ds: word ptr [nvidia_subsys_id]
+	mov	cx,4h
+	call	Write_Hex_Number
+	mov	si,OFFSET dos_message_26 + 36h
+	movzx	eax,ds: word ptr [nvidia_subsys_id_high]
+	mov	cx,4h
+	call	Write_Hex_Number
+	mov	dx,OFFSET dos_message_26
+	call	Print_String
+	mov	si,OFFSET dos_message_28 + 0Eh
+	movzx	eax,ds: byte ptr [pci_location_bus]
+	mov	cx,3h
+	call	Write_Integer_Number
+	mov	si,OFFSET dos_message_28 + 1Bh
+	movzx	eax,ds: byte ptr [pci_location]
+	shr	eax,3h
+	mov	cx,2h
+	call	Write_Integer_Number
+	mov	si,OFFSET dos_message_28 + 29h
+	movzx	eax,ds: byte ptr [pci_location]
+	and	eax,PCI_FUNCTION_MASK
+	mov	cx,1h
+	call	Write_Integer_Number
+	mov	dx,OFFSET dos_message_28
+	call	Print_String
+status_newax:
+	mov	dx,OFFSET dos_message_29
+	call	Print_String
+	mov	dx,OFFSET dos_message_31
+	call	Check_NEWAX_Install
+	jne	status_newax_print
+	mov	dx,OFFSET dos_message_30
+status_newax_print:
+	call	Print_String
+	cmp	dx,OFFSET dos_message_31
+	je	exit_newax
+	mov	bl,NEWAX_FLAG_TOGGLES
+	call	Write_Flags
+	test	es: byte ptr [status_flag],NEWAX_FLAG_FORCE_MEMORY
+	je	exit_newax
+	call	Write_Forced_Memory
+	jmp	exit_newax
+
 ;#INPUT#######################################################################
 ;
-;	NONE
+;	DX = Message
 ;
 ;#OUTPUT######################################################################
 ;
-;	NONE
+;	AH = Changed
 ;
 ;#COMMENT#####################################################################
 ;
-;	Write NEWAX status flags
+;	Write a string ended by '$'
 ;
 ;#############################################################################
 
-	Write_NEWAX_Status_Flag	proc	near
+Print_String	proc	near
 
-	mov	al,1h
-	mov	si,OFFSET flag_dos_message
-next_set_flag:
-	test	ds: byte ptr [status_flag_0],al
-	je	no_set_flag
-	xor	es: byte ptr [status_flag_0_tsr],al
-	mov	dx,ds: word ptr [si]
-	test	es: byte ptr [status_flag_0_tsr],al
-	jne	no_flag_set
-	mov	dx,ds: word ptr [si + SIZEOF WORD]
-no_flag_set:
-	push	ax
 	mov	ah,DOS_FUNC_DISPLAY_STRING
 	int	DOS_INTERRUPT
-	pop	ax
-no_set_flag:
-	add	si,SIZEOF DWORD
-	add	al,al
-	cmp	al,NEWAX_LAST_FLAG
-	jne	next_set_flag
-	test	ds: byte ptr [status_flag_1],NEWAX_VSYNC_OFF_FLAG
-	je	no_force_vsync
-	xor	es: byte ptr [status_flag_0_tsr],NEWAX_VSYNC_OFF_FLAG_TSR
-	mov	dx,OFFSET dos_message_37
-	test	es: byte ptr [status_flag_0_tsr],NEWAX_VSYNC_OFF_FLAG_TSR
-	jne	vsync_forced_to_off
-	mov	dx,OFFSET dos_message_38
-vsync_forced_to_off:
-	mov	ah,DOS_FUNC_DISPLAY_STRING
-	int	DOS_INTERRUPT
-no_force_vsync:
 	ret
 
-	Write_NEWAX_Status_Flag	endp
+Print_String	endp
 
 ;#INPUT#######################################################################
 ;
@@ -1174,153 +1220,483 @@ no_force_vsync:
 ;
 ;#OUTPUT######################################################################
 ;
-;	C(0) = Supported
-;	Z(1) = Not supported
+;	ZF = 1: This version is resident and ES is its segment
+;	ZF = 0: NEWAX is not resident
 ;
 ;#COMMENT#####################################################################
 ;
-;	Detect Nvidia supported card
+;	Ask INT 10h for the NEWAX identification (4F17h, BX='MP'). The resident part answers
+;	with its segment in ES and its version in BX. A different answer from a NEWAX of another
+;	version, which keeps its data in other places, ends the program
 ;
 ;#############################################################################
 
-	Detect_Supported_Nvidia	proc	near
+Check_NEWAX_Install	proc	near
 
-	mov	ax,4F06h
-	mov	bx,1h
-	int	10h
-	cmp	ax,4Fh
-	jne	valid_nvidia_gen
+	push	es
+	push	dx
+	mov	ax,(VESA_ID SHL 8h) + VESA_FUNC_MPID_FUNC
+	mov	bx,'MP'
+	int	VIDEO_INTERRUPT
+	pop	dx
+	cmp	ax,VESA_ID
+	jne	newax_absent
+	cmp	bx,NEWAX_MPID_SIGNATURE
+	jne	newax_other_version
+	pop	bx
+	ret
+newax_absent:
+	pop	es
+	ret
+newax_other_version:
+	mov	dx,OFFSET dos_message_40
+	jmp	exit_with_message
+
+Check_NEWAX_Install	endp
+
+;#INPUT#######################################################################
+;
+;	ES = Segment that receives the settings (resident NEWAX or this program)
+;	DS:[switches], DS:[vesa_memory] = Requested switches and forced memory
+;
+;#OUTPUT######################################################################
+;
+;	AX, BX, CX, DX, SI = Changed
+;
+;#COMMENT#####################################################################
+;
+;	Apply /M and toggle the /1 /2 /P /V settings, then tell the result
+;
+;#############################################################################
+
+Apply_Switches	proc	near
+
+	test	ds: byte ptr [switches_high],HIGH NEWAX_SWITCH_M
+	je	apply_toggles
+	mov	ax,ds: word ptr [vesa_memory]
+	mov	es: word ptr [vesa_memory],ax
+	or	es: byte ptr [status_flag],NEWAX_FLAG_FORCE_MEMORY
+	call	Write_Forced_Memory
+apply_toggles:
+	mov	bl,ds: byte ptr [switches]
+	xor	es: byte ptr [status_flag],bl
+
+Apply_Switches	endp
+
+;#INPUT#######################################################################
+;
+;	BL = Settings to tell (NEWAX_FLAG_*)
+;	ES = Segment of the settings
+;
+;#OUTPUT######################################################################
+;
+;	AX, DX, SI = Changed
+;
+;#COMMENT#####################################################################
+;
+;	Write the state of the toggle settings selected in BL
+;
+;#############################################################################
+
+Write_Flags	proc	near
+
+	mov	si,OFFSET flag_dos_message
+next_status_flag:
+	lodsb
+	test	al,al
+	je	exit_write_flags
+	test	bl,al
+	je	skip_status_flag
+	mov	dx,ds: word ptr [si]
+	test	es: byte ptr [status_flag],al
+	jne	print_status_flag
+	mov	dx,ds: word ptr [si + 2h]
+print_status_flag:
+	call	Print_String
+skip_status_flag:
+	add	si,4h
+	jmp	next_status_flag
+exit_write_flags:
+	ret
+
+Write_Flags	endp
+
+;#INPUT#######################################################################
+;
+;	ES = Segment of the settings
+;
+;#OUTPUT######################################################################
+;
+;	AX, CX, DX, SI = Changed
+;
+;#COMMENT#####################################################################
+;
+;	Write the forced VESA memory size in KiB
+;
+;#############################################################################
+
+Write_Forced_Memory	proc	near
+
+	mov	si,OFFSET dos_message_34 + 1Ch
+	movzx	eax,es: word ptr [vesa_memory]
+	shl	eax,NEWAX_MEMORY_SHIFT
+	mov	cx,NEWAX_MEMORY_DIGITS
+	call	Write_Integer_Number
+	mov	dx,OFFSET dos_message_34
+	jmp	Print_String
+
+Write_Forced_Memory	endp
+
+;#INPUT#######################################################################
+;
+;	NONE
+;
+;#OUTPUT######################################################################
+;
+;	CF = 1: The PCI BIOS is not available (DX = message)
+;	CF = 0: The scan is done, NEWAX_DETECTED and NEWAX_DETECTED_PRIMARY tell what was found
+;
+;#COMMENT#####################################################################
+;
+;	Look for an Nvidia display controller. It is the primary one when it answers the VGA
+;	ports (a controller that is not the primary one does not decode them)
+;
+;#############################################################################
+
+Found_NVIDIA_Card	proc	near
+
+	mov	ax,PCI_FUNC_INSTALLATION_CHECK
+	xor	edi,edi
+	int	PCI_INTERRUPT
+	jc	no_pci_bios
+	test	ah,ah
+	jne	no_pci_bios
+	cmp	edx,' ICP'
+	jne	no_pci_bios
+	mov	ds: byte ptr [pci_mechanism],al
+	mov	ds: word ptr [pci_version],bx
+	mov	ds: byte ptr [pci_bus],cl
+	xor	bx,bx
+read_pci_function:
+	test	bl,PCI_FUNCTION_MASK
+	jne	read_pci_register_0
+	mov	ds: byte ptr [pci_multi],NEWAX_STRING_TERMINATOR
+read_pci_register_0:
+	xor	di,di
+	call	Read_PCI_Data_Dword
+	jc	next_pci_function
+	cmp	cx,PCI_NO_DEVICE
+	je	next_pci_function
+	test	cx,cx
+	je	next_pci_function
+	test	bl,PCI_FUNCTION_MASK
+	jne	test_pci_function
+	push	ecx
+	mov	di,PCI_HEADER_REGISTER
+	call	Read_PCI_Data_Dword
+	shr	ecx,HW_32BIT_HIGH
+	mov	ds: byte ptr [pci_multi],cl
+	pop	ecx
+test_pci_function:
+	cmp	cx,NVIDIA_PCI_ID
+	jne	next_pci_function
+	shr	ecx,HW_32BIT_HIGH
+	mov	ds: word ptr [nvidia_device_id],cx
+	mov	di,PCI_CLASS_CODE_REGISTER
+	call	Read_PCI_Data_Dword
+	mov	ds: byte ptr [nvidia_revision],cl
+	and	ecx,PCI_CLASS_MASK
+	cmp	ecx,PCI_CLASS_VGA
+	jne	next_pci_function
+	mov	di,PCI_SUBSYSTEM_ID_REGISTER
+	call	Read_PCI_Data_Dword
+	mov	ds: dword ptr [nvidia_subsys_id],ecx
+	or	ds: byte ptr [status_flag_0],NEWAX_DETECTED
+	call	Test_Primary_Display
+	je	next_pci_function
+	or	ds: byte ptr [status_flag_0],NEWAX_DETECTED_PRIMARY
+	mov	ds: word ptr [pci_location],bx
+	clc
+	ret
+next_pci_function:
+	test	bl,PCI_FUNCTION_MASK
+	jne	next_pci_function_number
+	test	ds: byte ptr [pci_multi],PCI_MULTIFUNCTION_FLAG
+	jne	next_pci_function_number
+	or	bl,PCI_FUNCTION_MASK
+next_pci_function_number:
+	inc	bl
+	jne	read_pci_function
+	cmp	bh,ds: byte ptr [pci_bus]
+	jae	end_pci_scan
+	inc	bh
+	jmp	read_pci_function
+end_pci_scan:
+	clc
+	ret
+no_pci_bios:
+	mov	dx,OFFSET dos_message_03
+	stc
+	ret
+
+Found_NVIDIA_Card	endp
+
+;#INPUT#######################################################################
+;
+;	BX = Bus and device/function of a VGA controller
+;
+;#OUTPUT######################################################################
+;
+;	ZF = 1: Another VGA controller answers the VGA ports, so this is not the primary one
+;	ZF = 0: Primary VGA controller
+;
+;#COMMENT#####################################################################
+;
+;	Stop the controller from decoding I/O and memory accesses (command register, 16 bits
+;	so the status bits are left alone), write a value in the PEL mask register and read
+;	it back: only another VGA controller can answer. The command register is restored
+;
+;#############################################################################
+
+Test_Primary_Display	proc	near
+
+	mov	dx,VGA_PEL_MASK_REG
+	in	al,dx
+	push	ax
+	mov	al,VGA_PEL_MASK_ID1
+	out	dx,al
+	mov	di,PCI_COMMAND_REGISTER
+	call	Read_PCI_Data_Dword
+	mov	si,cx
+	and	cx,NOT PCI_COMMAND_IO_MEMORY
+	movzx	ebp,bx
+	shl	ebp,HW_16BIT_HIGH
+	or	ebp,PCI_ENABLE + PCI_COMMAND_REGISTER
+	mov	dx,PCI_REG_START
+	mov	eax,ebp
+	cli
+	out	dx,eax
+	mov	dx,PCI_REG_DATA
+	mov	ax,cx
+	out	dx,ax
+	mov	dx,VGA_PEL_MASK_REG
+	mov	al,VGA_PEL_MASK_ID2
+	out	dx,al
+	in	al,dx
+	mov	cl,al
+	mov	dx,PCI_REG_START
+	mov	eax,ebp
+	out	dx,eax
+	mov	dx,PCI_REG_DATA
+	mov	ax,si
+	out	dx,ax
+	sti
+	mov	dx,VGA_PEL_MASK_REG
+	pop	ax
+	out	dx,al
+	cmp	cl,VGA_PEL_MASK_ID2
+	ret
+
+Test_Primary_Display	endp
+
+;#INPUT#######################################################################
+;
+;	BX = Bus and device/function, DI = Register
+;
+;#OUTPUT######################################################################
+;
+;	CF = 1: The read failed
+;	CF = 0: ECX = Doubleword
+;
+;#COMMENT#####################################################################
+;
+;	Read a doubleword of the PCI configuration space with the PCI BIOS. Register 0 of
+;	function 1 to 7 is read directly when the BIOS tells that the function is absent.
+;	All the registers except ECX are preserved, whatever the PCI BIOS does
+;
+;#############################################################################
+
+Read_PCI_Data_Dword	proc	near
+
+	push	eax
+	push	ebx
+	push	edx
+	push	esi
+	push	edi
+	push	ebp
+	mov	ax,PCI_FUNC_READ_CONFIGURATION_DWORD
+	int	PCI_INTERRUPT
+	jc	exit_read_pci
+	test	ah,ah
+	stc
+	jne	exit_read_pci
+	test	di,di
+	jne	valid_pci_read
+	test	bl,PCI_FUNCTION_MASK
+	je	valid_pci_read
+	cmp	ecx,PCI_NO_DEVICE_LONG
+	jne	valid_pci_read
+	movzx	eax,bx
+	shl	eax,HW_16BIT_HIGH
+	or	eax,PCI_ENABLE
+	mov	dx,PCI_REG_START
+	out	dx,eax
+	mov	dx,PCI_REG_DATA
+	in	eax,dx
+	xchg	eax,ecx
+valid_pci_read:
+	clc
+exit_read_pci:
+	pop	ebp
+	pop	edi
+	pop	esi
+	pop	edx
+	pop	ebx
+	pop	eax
+	ret
+
+Read_PCI_Data_Dword	endp
+
+;#INPUT#######################################################################
+;
+;	NONE
+;
+;#OUTPUT######################################################################
+;
+;	ZF = 1: Nvidia graphic card not detected as primary
+;	ZF = 0: Nvidia graphic card detected as primary
+;
+;#COMMENT#####################################################################
+;
+;	Write the result of the Nvidia graphic card detection
+;
+;#############################################################################
+
+Write_Nvidia_Detect	proc	near
+
+	mov	dx,OFFSET dos_message_22
+	call	Print_String
+	mov	dx,OFFSET dos_message_24
+	test	ds: byte ptr [status_flag_0],NEWAX_DETECTED
+	je	print_nvidia_detect
+	mov	dx,OFFSET dos_message_23
+	test	ds: byte ptr [status_flag_0],NEWAX_DETECTED_PRIMARY
+	jne	print_nvidia_detect
+	mov	dx,OFFSET dos_message_25
+print_nvidia_detect:
+	call	Print_String
+	test	ds: byte ptr [status_flag_0],NEWAX_DETECTED_PRIMARY
+	ret
+
+Write_Nvidia_Detect	endp
+
+;#INPUT#######################################################################
+;
+;	NONE
+;
+;#OUTPUT######################################################################
+;
+;	CF = 1: The card has a different extended register layout (message written)
+;	CF = 0: Supported
+;
+;#COMMENT#####################################################################
+;
+;	Detect the Nvidia generations that NEWAX supports. Function 4F06h reports the
+;	scan line length in bytes: it changes when the extended offset register (CRTC 3Bh)
+;	is changed only on the generations that use that register. The registers are
+;	restored
+;
+;#############################################################################
+
+Detect_Supported_Nvidia	proc	near
+
+	mov	ax,(VESA_ID SHL 8h) + VESA_FUNC_SET_GET_SCANLINE
+	mov	bx,VESA_GET_SCANLINE_LEN
+	int	VIDEO_INTERRUPT
+	cmp	ax,VESA_ID
+	jne	valid_nvidia_generation
 	push	bx
 	call	Get_CRTC_Port
-	mov	al,3Fh
+	mov	al,NVIDIA_CRTC_UNLOCK_REG
 	out	dx,al
 	inc	dx
 	in	al,dx
-	xchg	ax,cx
+	mov	cl,al
 	dec	dx
-	mov	al,3Fh
-	out	dx,al
-	inc	dx
-	mov	al,57h
-	out	dx,al
-	dec	dx
-	mov	al,3Bh
+	mov	ax,(NVIDIA_CRTC_UNLOCK_VALUE SHL 8h) + NVIDIA_CRTC_UNLOCK_REG
+	out	dx,ax
+	mov	al,NVIDIA_EXTENDED_OFFSET
 	out	dx,al
 	inc	dx
 	in	al,dx
 	mov	ch,al
+	xor	al,1h
 	dec	dx
-	mov	al,3Bh
-	out	dx,al
-	inc	dx
-	mov	al,1h
-	out	dx,al
+	mov	ah,al
+	mov	al,NVIDIA_EXTENDED_OFFSET
+	out	dx,ax
 	push	cx
-	mov	ax,4F06h
-	mov	bx,1h
-	int	10h
-	pop	cx	
+	mov	ax,(VESA_ID SHL 8h) + VESA_FUNC_SET_GET_SCANLINE
+	mov	bx,VESA_GET_SCANLINE_LEN
+	int	VIDEO_INTERRUPT
+	pop	cx
 	call	Get_CRTC_Port
-	mov	al,3Bh
-	out	dx,al
-	inc	dx
-	mov	al,ch
-	out	dx,al
-	dec	dx
-	mov	al,3Fh
-	out	dx,al
-	xchg	ax,cx
-	inc	dx
-	out	dx,al
+	mov	al,NVIDIA_EXTENDED_OFFSET
+	mov	ah,ch
+	out	dx,ax
+	mov	al,NVIDIA_CRTC_UNLOCK_REG
+	mov	ah,cl
+	out	dx,ax
 	pop	cx
 	cmp	cx,bx
-	je	no_nvidia_supported
-valid_nvidia_gen:
+	je	no_supported_nvidia
+valid_nvidia_generation:
 	clc
 	ret
-no_nvidia_supported:
+no_supported_nvidia:
 	mov	dx,OFFSET dos_message_39
-	mov	ah,DOS_FUNC_DISPLAY_STRING
-	int	DOS_INTERRUPT
+	call	Print_String
 	stc
 	ret
-	
-        Detect_Supported_Nvidia	endp
+
+Detect_Supported_Nvidia	endp
 
 ;#INPUT#######################################################################
 ;
-;	NONE
+;	ES = Segment that receives the results (this program or the resident NEWAX)
 ;
 ;#OUTPUT######################################################################
 ;
-;	Z(0) = Not detected
-;	Z(1) = Detected
+;	ES = Segment of the results
 ;
 ;#COMMENT#####################################################################
 ;
-;	Write message for detected Nvidia card
+;	Find out whether the original VBIOS has working 4F06h (get scan line length) and
+;	4F07h (set display start) functions, and whether window A works when a mode is open
+;	as linear (see Test_Linear_Bank). When NEWAX is resident the results saved at
+;	installation are used, otherwise the functions are tried in the 640x480x8 VESA mode
+;	(the screen is cleared and the title written again)
 ;
 ;#############################################################################
 
-	Write_Nvidia_Detect	proc	near
-	
-	mov	dx,OFFSET dos_message_22
-	mov	ah,DOS_FUNC_DISPLAY_STRING
-	int	DOS_INTERRUPT
-	mov	dx,OFFSET dos_message_24
-	test	ds: byte ptr [status_flag_0],NEWAX_NVIDIA_DETECTED OR NEWAX_NVIDIA_DETECTED_PRIMARY
-	je	write_nvidia_detect
-	mov	dx,OFFSET dos_message_23
-	test	ds: byte ptr [status_flag_0],NEWAX_NVIDIA_DETECTED_PRIMARY
-	jne	write_nvidia_detect
-	mov	dx,OFFSET dos_message_25
-write_nvidia_detect:
-	mov	ah,DOS_FUNC_DISPLAY_STRING
-	int	DOS_INTERRUPT
-	test	ds: byte ptr [status_flag_0],NEWAX_NVIDIA_DETECTED_PRIMARY
-	ret
-
-	Write_Nvidia_Detect	endp
-
-;#INPUT#######################################################################
-;
-;	NONE
-;
-;#OUTPUT######################################################################
-;
-;	DS: BYTE [status_flag_0] = VESA function status
-;
-;#COMMENT#####################################################################
-;
-;	Check VESA function 4F07h and 4f06h
-;
-;#############################################################################
-
-	Check_VESA_Override_Function	proc	near
+Check_VESA_Override_Function	proc	near
 
 	pusha
 	call	Check_NEWAX_Install
-	cmp	ax,VESA_ID
-	jne	direct_vesa_check
-	mov	al,es: byte ptr [status_flag_0_tsr]
-	and	al,NEWAX_VESA_SCANLINE_TSR OR NEWAX_VESA_START_ADDRESS_TSR
-	or	ds: byte ptr [status_flag_0],al
-	mov	ax,cs
-	mov	es,ax
-	popa
-	ret
-direct_vesa_check:
+	je	exit_check_vesa
+	push	cs
+	pop	es
 	mov	ax,(VESA_ID SHL 8h) + VESA_FUNC_OPEN_VIDEO_MODE
 	mov	bx,VESA_VIDEO_MODE_640X480X8
 	int	VIDEO_INTERRUPT
 	cmp	ax,VESA_ID
 	jne	fail_direct_check
 	mov	ax,(VESA_ID SHL 8h) + VESA_FUNC_SET_GET_SCANLINE
-	mov	bl,VESA_GET_SCANLINE
+	mov	bl,VESA_GET_SCANLINE_LEN
 	int	VIDEO_INTERRUPT
 	cmp	ax,VESA_ID
 	je	valid_func_scanline
-	or	ds: byte ptr [status_flag_0],NEWAX_VESA_SCANLINE
+	or	ds: byte ptr [status_flag],NEWAX_FLAG_SCANLINE_FAIL
 valid_func_scanline:
 	mov	ax,(VESA_ID SHL 8h) + VESA_FUNC_SET_GET_START_ADDRESS
 	mov	bx,VESA_SET_START_ADDRESS
@@ -1328,407 +1704,160 @@ valid_func_scanline:
 	mov	dx,VESA_TEST_VERTICAL_START
 	int	VIDEO_INTERRUPT
 	cmp	ax,VESA_ID
-	je	fail_direct_check
-	or	ds: byte ptr [status_flag_0],NEWAX_VESA_START_ADDRESS
+	je	check_linear_bank
+	or	ds: byte ptr [status_flag],NEWAX_FLAG_START_ADDRESS_FAIL
+check_linear_bank:
+	call	Test_Linear_Bank
 fail_direct_check:
+	push	cs
+	pop	es
 	mov	ax,(VGA_FUNC_SET_MODE SHL 8h) + VGA_VIDEO_MODE_80x25XTEXT
 	int	VIDEO_INTERRUPT
-	mov	ah,DOS_FUNC_DISPLAY_STRING
 	mov	dx,OFFSET dos_message_00
-	int	DOS_INTERRUPT
-	mov	al,ds: byte ptr [status_flag_0]
-	and	al,NEWAX_VESA_SCANLINE OR NEWAX_VESA_START_ADDRESS
-	or	ds: byte ptr [status_flag_0_tsr],al
+	call	Print_String
+exit_check_vesa:
 	popa
 	ret
 
-	Check_VESA_Override_Function	endp
+Check_VESA_Override_Function	endp
 
 ;#INPUT#######################################################################
 ;
-;	DS:SI = Offset for integer number
-;	EAX = Integer number
-;	CX = Integer digits
+;	DS = CS
 ;
 ;#OUTPUT######################################################################
 ;
-;	DS:SI = Written integer number:
+;	AX, BX, CX, DX, ES, DI = Changed
+;	linear_bank_ok = NEWAX_LINEAR_BANK_OK when window A moves in the linear mode
 ;
 ;#COMMENT#####################################################################
 ;
-;	Write integer 32 bit number at offset DS:SI
+;	Open the 640x480x8 mode as linear and find out whether the bank of window A changes
+;	the memory that the window shows. The first bytes of bank 1 and bank 0 are set to
+;	different values (the content of the video memory is not known after a mode set),
+;	then bank 1 is read again: the first value means that the banks are different
+;	memories, the second one that the window does not move. Bank 0 is read again too,
+;	to be sure that the window keeps what is written in it. Anything unexpected (the
+;	mode does not open, the VBIOS refuses a bank, another value) counts as a window
+;	that does not work. 4F02h uses the result to clear the linear modes
 ;
 ;#############################################################################
 
-	Write_Integer_Number32	proc	near
+Test_Linear_Bank	proc	near
+
+	mov	ax,(VESA_ID SHL 8h) + VESA_FUNC_OPEN_VIDEO_MODE
+	mov	bx,VESA_VIDEO_MODE_640X480X8 + (VESA_OPEN_LINEAR_FLAG SHL 8h)
+	int	VIDEO_INTERRUPT
+	cmp	ax,VESA_ID
+	jne	exit_test_linear_bank
+	mov	ax,(VESA_ID SHL 8h) + VESA_FUNC_GET_VIDEO_MODE_INFO
+	mov	cx,VESA_VIDEO_MODE_640X480X8
+	mov	di,OFFSET end_of_image + NEWAX_ARG_POINTERS_SIZE
+	push	cs
+	pop	es
+	int	VIDEO_INTERRUPT
+	cmp	ax,VESA_ID
+	jne	exit_test_linear_bank
+	mov	es,ds: word ptr [di].ModeInfoBlock.WinASegment
+	mov	dx,1h
+	call	Select_Test_Bank
+	jne	exit_test_linear_bank
+	mov	es: byte ptr [NEWAX_BANK_TEST_OFFSET],NEWAX_BANK_TEST_EMPTY
+	xor	dx,dx
+	call	Select_Test_Bank
+	jne	exit_test_linear_bank
+	mov	es: byte ptr [NEWAX_BANK_TEST_OFFSET],NEWAX_BANK_TEST_MARK
+	mov	dx,1h
+	call	Select_Test_Bank
+	jne	exit_test_linear_bank
+	cmp	es: byte ptr [NEWAX_BANK_TEST_OFFSET],NEWAX_BANK_TEST_EMPTY
+	jne	exit_test_linear_bank
+	xor	dx,dx
+	call	Select_Test_Bank
+	jne	exit_test_linear_bank
+	cmp	es: byte ptr [NEWAX_BANK_TEST_OFFSET],NEWAX_BANK_TEST_MARK
+	jne	exit_test_linear_bank
+	mov	ds: byte ptr [linear_bank_ok],NEWAX_LINEAR_BANK_OK
+exit_test_linear_bank:
+	ret
+
+Test_Linear_Bank	endp
+
+;#INPUT#######################################################################
+;
+;	DX = Bank
+;
+;#OUTPUT######################################################################
+;
+;	ZF = 1: The VBIOS selected the bank
+;	AX, BX = Changed
+;
+;#COMMENT#####################################################################
+;
+;	Select a bank of window A
+;
+;#############################################################################
+
+Select_Test_Bank	proc	near
+
+	mov	ax,(VESA_ID SHL 8h) + VESA_FUNC_SET_BANK
+	xor	bx,bx
+	int	VIDEO_INTERRUPT
+	cmp	ax,VESA_ID
+	ret
+
+Select_Test_Bank	endp
+
+;#INPUT#######################################################################
+;
+;	EAX = Number, CX = Digits, SI = Position of the last digit
+;
+;#OUTPUT######################################################################
+;
+;	NONE
+;
+;#COMMENT#####################################################################
+;
+;	Write a number, as decimal or hexadecimal digits, at the end of a message
+;
+;#############################################################################
+
+Write_Hex_Number	proc	near
 
 	pushad
-next_integer_digit_32:
+	mov	bx,10h
+	jmp	Write_Digits
+
+Write_Hex_Number	endp
+
+Write_Integer_Number	proc	near
+
+	pushad
+	mov	bx,10
+
+Write_Integer_Number	endp
+
+Write_Digits	proc	near
+
+	movzx	ebx,bx
+next_integer_digit:
 	xor	edx,edx
-	mov	ebx,TEN_DIGIT
 	div	ebx
 	add	dl,'0'
+	cmp	dl,'9'
+	jbe	store_integer_digit
+	add	dl,7h
+store_integer_digit:
 	mov	ds: byte ptr [si],dl
 	dec	si
-	loop	next_integer_digit_32
+	loop	next_integer_digit
 	popad
 	ret
 
-	Write_Integer_Number32	endp
+Write_Digits	endp
 
+;	Messages and tables (not resident)
 
-;#INPUT#######################################################################
-;
-;	DS:SI = Offset for integer number
-;	AX = Integer number
-;	CX = Integer digits
-;
-;#OUTPUT######################################################################
-;
-;	DS:SI = Written integer number:
-;
-;#COMMENT#####################################################################
-;
-;	Write integer 16 bit number at offset DS:SI
-;
-;#############################################################################
-
-	Write_Integer_Number16	proc	near
-
-	pusha
-next_integer_digit_16:
-	xor	dx,dx
-	mov	bx,TEN_DIGIT
-	div	bx
-	add	dl,'0'
-	mov	ds: byte ptr [si],dl
-	dec	si
-	loop	next_integer_digit_16
-	popa
-	ret
-
-	Write_Integer_Number16	endp
-
-;#INPUT#######################################################################
-;
-;	DS:SI = Offset for hexadecimal number
-;	AX = Hexadecimal number
-;	CX = Hexadecimal digits
-;
-;#OUTPUT######################################################################
-;
-;	DS:SI = Written hexadecimal number:
-;
-;#COMMENT#####################################################################
-;
-;	Write hexadecimal number at offset DS:SI
-;
-;#############################################################################
-
-	Write_Hex_Number	proc	near
-
-	pusha
-next_hex_digit:
-	mov	dl,al
-	shr	ax,4h
-	and	dl,0Fh
-	add	dl,'0'
-	cmp	dl,'9'
-	jbe	num_hex
-	add	dl,7h
-num_hex:
-	mov	ds: byte ptr [si],dl
-	dec	si
-	loop	next_hex_digit
-	popa
-	ret
-
-	Write_Hex_Number	endp
-
-;#INPUT#######################################################################
-;
-;	NONE
-;
-;#OUTPUT######################################################################
-;
-;	CARRY(0) = Nvidia card found
-;	CARRY(1) = Nvidia card not found
-;		DS: WORD [dos_message_pointer] = Error message
-;
-;#COMMENT#####################################################################
-;
-;	Found primary Nvidia graphic card
-;
-;#############################################################################
-
-	Found_NVIDIA_Card	proc	near
-
-	mov	ds: word ptr [dos_message_pointer],OFFSET dos_message_03
-	mov	ax,PCI_FUNC_INSTALLATION_CHECK
-	xor	edi,edi
-	int	1Ah
-	jc	no_pci_bus
-	or	ah,ah
-	jne	no_pci_bus
-	cmp	edx,' ICP'
-	jne	no_pci_bus
-	mov	ds: byte ptr [pci_spec],al
-	mov	ds: word ptr [pci_version],bx
-	mov	ds: byte ptr [pci_bus],cl
-	inc	cx
-	mov	ds: byte ptr [pci_buses],cl
-read_pci_device:
-	xor	di,di
-	call	Read_PCI_Data_Dword
-	jc	next_pci_device
-	or	ah,ah
-	jne	next_pci_device
-	cmp	cx,PCI_NO_DEVICE
-	je	next_pci_device
-	or	cx,cx
-	je	next_pci_device
-	cmp	cx,NVIDIA_PCI_ID
-	jne	end_pci_probe
-	shr	ecx,HW_32BIT_HIGH
-	mov	ds: word ptr [nvidia_device_id],cx
-	mov	di,PCI_HEADER_REGISTER
-	call	Read_PCI_Data_Dword
-	shr	ecx,HW_32BIT_HIGH
-	mov	dl,cl
-	test	cl,PCI_HEADER_LAYOUT
-	jne	end_pci_probe
-	mov	di,PCI_SUBSYSTEM_ID_REGISTER
-	call	Read_PCI_Data_Dword
-	mov	ds: dword ptr [nvidia_subsys_id],ecx
-	mov	di,PCI_CLASS_CODE_REGISTER
-	call	Read_PCI_Data_Dword
-	mov	ds: byte ptr [nvidia_revision],cl
-	shr	ecx,HW_16BIT_HIGH
-	cmp	cl,PCI_VGA_INTERFACE
-	jne	end_pci_probe
-	shr	ecx,HW_16BIT_HIGH
-	cmp	cl,PCI_VGA_SUB_CLASS
-	jne	end_pci_probe
-	shr	ecx,HW_16BIT_HIGH
-	cmp	cl,PCI_VGA_BASE_CLASS
-	jne	end_pci_probe
-	or	ds: byte ptr [status_flag_0],NEWAX_NVIDIA_DETECTED
-	mov	dx,VGA_PEL_MASK_REG
-	in	al,dx
-	mov	bh,al
-	mov	al,VGA_PEL_MASK_ID1
-	out	dx,al
-	mov	di,PCI_COMMAND_REGISTER
-	call	Read_PCI_Data_Dword
-	mov	esi,ecx
-	and	ecx,NOT (PCI_COMMAND_IO_SPACE_FLAG OR PCI_COMMAND_MEMORY_SPACE_FLAG)
-	movzx	eax,ds: byte ptr [bus_number]
-	shl	eax,HW_32BIT_HIGH
-	mov	al,ds: byte ptr [devfun_number]
-	shl	ax,HW_16BIT_HIGH
-	add	ax,di
-	or	eax,PCI_ENABLE
-	mov	dx,PCI_REG_START
-	out	dx,eax
-	xchg	eax,ebp
-	mov	dl,(PCI_REG_START AND HW_BYTE_MASK) + SIZEOF DWORD
-	xchg	eax,ecx
-	cli
-	out	dx,eax
-	push	dx
-	mov	dx,VGA_PEL_MASK_REG
-	mov	al,VGA_PEL_MASK_ID2
-	out	dx,al
-	in	al,dx
-	mov	bl,al
-	pop	dx
-	xchg	eax,ebp
-	mov	dl,(PCI_REG_START AND HW_BYTE_MASK)
-	out	dx,eax
-	mov	dl,(PCI_REG_START AND HW_BYTE_MASK) + SIZEOF DWORD
-	xchg	eax,esi
-	out	dx,eax
-	sti
-	mov	dx,VGA_PEL_MASK_REG
-	mov	al,bh
-	out	dx,al
-	cmp	bl,VGA_PEL_MASK_ID2
-	jne	ok_nvidia_card
-end_pci_probe:
-	test	ds: byte ptr [devfun_number],PCI_MAX_MULTIFUNCTION
-	jne	next_pci_device
-	test	dl,PCI_MULTIFUNCTION_FLAG
-	je	next_dev_pci
-	inc	ds: byte ptr [devfun_number]
-	jmp	read_pci_device
-next_pci_device:
-	test	ds: byte ptr [devfun_number],PCI_MAX_MULTIFUNCTION
-	je	next_dev_pci
-	add	ds: byte ptr [devfun_number],PCI_NEXT_MULTIFUNCTION
-	je	entry_pci_dev
-	jmp	read_pci_device
-next_dev_pci:
-	add	ds:byte ptr [devfun_number],PCI_NEXT_DEVICE
-	jne	read_pci_device
-entry_pci_dev:
-	inc	ds: byte ptr [bus_number]
-	mov	al,ds: byte ptr [bus_number]
-	cmp	al,ds: byte ptr [pci_bus]
-	jbe	read_pci_device
-	clc
-	ret
-ok_nvidia_card:
-	or	ds: byte ptr [status_flag_0],NEWAX_NVIDIA_DETECTED_PRIMARY
-  	clc
-	ret
-no_pci_bus:
-	stc
-	ret
-
-	Found_NVIDIA_Card	endp
-
-;#INPUT#######################################################################
-;
-;	NONE
-;
-;#OUTPUT######################################################################
-;
-;	AX = VESA_ID -> Installation checked
-;		ES = TSR segment
-;	AX != VESA_ID -> Installation not checked
-;
-;#COMMENT#####################################################################
-;
-;	Check NEWAX installation
-;
-;#############################################################################
-
-	Check_NEWAX_Install	proc	near
-
-	mov	ax,(VESA_ID SHL 8h) + VESA_FUNC_MPID_FUNC
-	mov	bx,'MP'
-	int	VIDEO_INTERRUPT
-	ret
-
-	Check_NEWAX_Install	endp
-
-;#INPUT#######################################################################
-;
-;	DS:SI = Pointer to the memory area for storing pointers to args
-;
-;#OUTPUT######################################################################
-;
-;	DS: BYTE [SI] = Number of args = n_args
-;	DS: WORD [SI + 1h + <0 ... n_args - 1h>] = Pointer to args
-;
-;#COMMENT#####################################################################
-;
-;	Read command line args
-;
-;#############################################################################
-
-	Get_Args	proc	near
-
-	pusha
-	xor	bx,bx
-	push	si
-	inc	si
-	mov	di,DOS_OFFSET_INIT_ARGS
-	movzx	cx,ds: byte ptr [di-1h]
-	or	cl,cl
-	je	exit_get_args
-	mov	al,' '
-another_arg:
-	repe	scasb
-	je	exit_get_args
-	inc	bx
-	mov	ds: word ptr [si],di
-	dec	ds: word ptr [si]
-	inc	si
-	inc	si
-	repne	scasb
-	jne	set_final_string
-	mov	ds: byte ptr [di-1h],ch
-	jmp	another_arg
-set_final_string:
-	mov	ds: byte ptr [di],ch
-exit_get_args:
-	pop	si
-	mov	ds: byte ptr [si],bl
-	popa
-	ret
-
-	Get_Args	endp
-
-;#INPUT#######################################################################
-;
-;	DI = PCI register
-;	DS: BYTE [bus_number] = PCI bus number
-;	DS: BYTE [devfun_number] = PCI device/function number
-;
-;#OUTPUT######################################################################
-;
-;	CARRY(0) = Ok
-;		AH = 0x00
-;		ECX = Data read
-;	CARRY(1) = Error
-;		AH = Error
-;
-;#COMMENT#####################################################################
-;
-;	Read PCI addressing space dword register
-;
-;#############################################################################
-
-	Read_PCI_Data_Dword	proc	near
-
-	push	ebx
-	push	edx
-	push	esi
-	push	edi
-	push	ebp	
-	mov	ax,PCI_FUNC_READ_CONFIGURATION_DWORD
-	mov	bh,ds: byte ptr [bus_number]
-	mov	bl,ds: byte ptr [devfun_number]
-	int	PCI_INTERRUPT
-	pushf
-	or	di,di
-	jne	valid_pci_read_bios
-	mov	al,ds: byte ptr [devfun_number]
-	and	al,PCI_MAX_MULTIFUNCTION
-	or	al,al
-	je	valid_pci_read_bios
-	cmp	ecx,PCI_NO_DEVICE_LONG
-	jne	valid_pci_read_bios
-	movzx	eax,ds: byte ptr [bus_number]
-	shl	eax,HW_32BIT_HIGH
-	mov	al,ds: byte ptr [devfun_number]
-	shl	ax,HW_16BIT_HIGH
-	add	ax,di
-	or	eax,PCI_ENABLE
-	mov	dx,PCI_REG_START
-	out	dx,eax
-	mov	dl,(PCI_REG_START AND HW_BYTE_MASK) + SIZEOF DWORD
-	in	eax,dx
-	xchg	eax,ecx
-	xor	ah,ah
-	popf
-	clc
-	jmp	entry_exit_pci
-valid_pci_read_bios:
-	popf
-entry_exit_pci:
-	pop	ebp
-	pop	edi
-	pop	esi
-	pop	edx
-	pop	ebx
-	ret
-
-	Read_PCI_Data_Dword	endp
-
-dos_message_00:
-	DB	'Nvidia kEpler/maxWell/pAscal fiX - NEWAX ',NEWAX_VER,' - NVIDIA mode',0Dh,0Ah,'$'
 dos_message_01:
 	DB	'Invalid DOS version (5.0 or above)',0Dh,0Ah,'$'
 dos_message_02:
@@ -1749,8 +1878,6 @@ dos_message_05:
 	DB	'               [/M:mmmmmm] = Set VESA memory to mmmmmm KiB',0Dh,0Ah,'$'
 dos_message_06:
 	DB	'NEWAX not installed',0Dh,0Ah,'$'
-dos_message_07:
-	DB	'One page mode: Enabled',0Dh,0Ah,'$'
 dos_message_08:
 	DB	'One page mode: Disabled',0Dh,0Ah,'$'
 dos_message_09:
@@ -1768,7 +1895,7 @@ dos_message_14:
 dos_message_15:
 	DB	'PCI version: X.X',0Dh,0Ah,'$'
 dos_message_16:
-	DB	'PCI specification: XXX',0Dh,0Ah,'$'
+	DB	'PCI mechanism: XXX',0Dh,0Ah,'$'
 dos_message_17:
 	DB	'PCI buses: XXX',0Dh,0Ah,'$'
 dos_message_18:
@@ -1790,7 +1917,7 @@ dos_message_25:
 dos_message_26:
 	DB	'PCI_ID: 10DE_XXXX - Revision: XX - SUBSYS_ID: XXXX_XXXX',0Dh,0Ah,'$'
 dos_message_28:
-	DB	'Bus number: XXX - Device: XX - Function X',0Dh,0Ah,'$'
+	DB	'Bus number: XXX - Device: XX - Function: X',0Dh,0Ah,'$'
 dos_message_29:
 	DB	'NEWAX: $'
 dos_message_30:
@@ -1813,37 +1940,46 @@ dos_message_38:
 	DB	'Vsync status: Default',0Dh,0Ah,'$'
 dos_message_39:
 	DB	'NEWAX support: Incompatible Nvidia graphic card detected',0Dh,0Ah,'$'
-flag_dos_message:
-	DW	OFFSET dos_message_07,OFFSET dos_message_08
-	DW	OFFSET dos_message_09,OFFSET dos_message_10
-	DW	OFFSET dos_message_11,OFFSET dos_message_12
-bus_number:
-	DB	0h
-devfun_number:
-	DB	0h
-status_flag_0:
-	DB	0h
-status_flag_1:
-	DB	0h
-dos_message_pointer:
-	DW	?
-pci_version:
-	DW	?
-pci_spec:
-	DB	?
-pci_bus:
-	DB	?
-pci_buses:
-	DB	?
-nvidia_device_id:
-	DW	?
-nvidia_subsys_id:
-	DD	?
-nvidia_revision:
-	DB	?
-vesa_buffer_func_0:
-	VbeInfoBlock <>
-void_buffer:
+dos_message_40:
+	DB	'Another version of NEWAX is installed',0Dh,0Ah,'$'
+dos_message_41:
+	DB	'Bank switching in linear mode: $'
 
+;	Switch letter, then the switch value (the toggles use the bits of the resident status flag)
+
+switch_table:
+	DB	'1'
+	DW	NEWAX_FLAG_ONE_PAGE
+	DB	'2'
+	DW	NEWAX_FLAG_VESA2
+	DB	'P'
+	DW	NEWAX_FLAG_PMI
+	DB	'V'
+	DW	NEWAX_FLAG_VSYNC_OFF
+	DB	'F'
+	DW	NEWAX_SWITCH_F
+	DB	'U'
+	DW	NEWAX_SWITCH_U
+	DB	'S'
+	DW	NEWAX_SWITCH_S
+	DB	NEWAX_STRING_TERMINATOR
+
+;	Toggle setting, message when it is set, message when it is clear
+
+flag_dos_message:
+	DB	NEWAX_FLAG_ONE_PAGE
+	DW	OFFSET dos_message_07,OFFSET dos_message_08
+	DB	NEWAX_FLAG_VESA2
+	DW	OFFSET dos_message_09,OFFSET dos_message_10
+	DB	NEWAX_FLAG_PMI
+	DW	OFFSET dos_message_11,OFFSET dos_message_12
+	DB	NEWAX_FLAG_VSYNC_OFF
+	DW	OFFSET dos_message_37,OFFSET dos_message_38
+	DB	NEWAX_STRING_TERMINATOR
+
+;	Work areas after the end of the file, not stored in it: the pointers to the words
+;	of the command line (at most 64) and then the buffer of function 4F00h (512 bytes)
+
+end_of_image:
 	CODE ENDS
 	END start_code

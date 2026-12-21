@@ -1,0 +1,6 @@
+NEWAX 0.13 (beta) - Nvidia VESA fix
+TSR for DOS: working VBE 4F06h/4F07h
+(scanline length, display start,
+panning), 4F05h/4F01h/4F02h fixes
+for Nvidia GPUs. Needs 386, DOS 5.
+Source (TASM) included. MIT.

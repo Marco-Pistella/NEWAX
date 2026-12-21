@@ -1,4 +1,4 @@
-# NEWAX 0.12 (beta)
+# NEWAX 0.13 (beta)
 
 **Nvidia kEpler/maxWell/pAscal fiX** — Advanced VESA VBE TSR for DOS
 
@@ -20,7 +20,7 @@ NEWAX programs the VGA and Nvidia extended CRTC registers directly, bypassing th
 
 Development, discussion, technical details and community testing:
 
-👉 **<https://www.vogons.org/viewtopic.php?t=57420>**
+👉 **<https://www.vogons.org/viewtopic.php?t=113512>**
 
 If you own an Nvidia GPU, **your test results are extremely valuable**.
 
@@ -50,7 +50,7 @@ Modern Nvidia VBIOS versions implement VESA functions incorrectly or not at all:
 - **4F06h** is missing or broken on many cards
 - BL=80h retrace logic is inverted, causing display flickering
 - Page count is wrong
-- VRAM boundary checks trigger INT 0 (divide by zero) on cards with ≥256MB VRAM
+- 4F06h triggers INT 0 (divide error: the 16-bit division overflows) on cards with ≥256MB VRAM
 
 NEWAX replaces these broken functions with **fully working implementations** based on
 reverse-engineered Nvidia CRTC registers.
@@ -59,147 +59,19 @@ reverse-engineered Nvidia CRTC registers.
 
 ## Discovery
 
-The Nvidia VBIOS unlock key **2469FDB9h**, required to access the extended CRTC
-registers on G7x (GeForce 7) and later architectures, was **first documented publicly
-by the author of this project**. The key is present in Nvidia VBIOS from the GeForce 7
-series through at least the Ampere generation. On earlier cards (RIVA TNT, GeForce 2/4/6)
-the extended CRTC registers are directly accessible without an unlock sequence.
+The Nvidia VBIOS unlock key **2469FDB9h**, which protects the extended CRTC registers
+on most G80 and later cards, was **first documented publicly by the author of this
+project**. The key is present in Nvidia VBIOS from the GeForce 7 series through at least
+the Ampere generation; it is absent on G86 and some early G80-family cards. NEWAX does
+not use the key: the unlock register sequence (CRTC 3Fh ← 57h) is enough on all supported
+hardware. On pre-G80 cards (RIVA TNT through GeForce 7) the extended CRTC registers are
+directly accessible without an unlock sequence.
 
 ---
 
-## Changes in NEWAX 0.12
+## Version history
 
-### New: complete 4F07h implementation
-
-NEWAX 0.12 extends the 4F07h handler with the remaining sub-functions, completing
-the full VESA VBE specification for Display Start Address / Panning:
-
-**BL=02h — Set Display Start Address (linear, pixel granularity)**
-The caller passes a linear byte offset in ECX. NEWAX converts it to X/Y coordinates
-using the current scanline length, then programs the hardware registers directly.
-Returns immediately without waiting for retrace.
-
-**BL=82h — Set Display Start Address (linear, byte granularity)**
-Identical to BL=02h in coordinate calculation but waits for vertical retrace before
-programming the hardware registers, unless `/V` (force VSync off) is active.
-
-**BL=04h — Get Display Start Address Status**
-Returns CX=0 (flip completed). Conservative implementation consistent with the
-hardware behavior observed on Nvidia GPUs, where BL=02h/82h program the registers
-synchronously without a pending-flip mechanism.
-
-This addition fixes compatibility with applications that use the linear addressing
-mode of 4F07h, including **Quake** (confirmed working on all tested Nvidia cards
-where 4F07h was previously broken) and **VBETEST**.
-
-### Improved: hardware compatibility detection
-
-The `Detect_Supported_Nvidia` routine has been redesigned with a more reliable
-approach. The previous method (XOR FFh test on CRTC 3Bh) produced false positives
-on some pre-G80 cards (GeForce 6200, Quadro FX 540 confirmed).
-
-The new routine uses VESA function 4F06h as an oracle:
-
-1. Call 4F06h BL=01h (get current scanline length) — save result
-2. If 4F06h is not supported (AX ≠ 4Fh) → card is supported by NEWAX
-3. If 4F06h is supported: unlock CRTC, write 1h to CRTC 3Bh, call 4F06h again
-4. Restore CRTC 3Bh and lock state
-5. If the second 4F06h result differs from the first → CRTC 3Bh affected the
-   scanline length → card is supported (G80+)
-6. If results are identical → CRTC 3Bh has no effect → card is not supported
-
-This eliminates the false positives on pre-G80 hardware confirmed in 0.11.1 testing.
-
----
-
-## Changes in NEWAX 0.11
-
-### New: hardware compatibility detection (`Detect_Supported_Nvidia`)
-
-NEWAX 0.11 introduces a new routine that distinguishes supported from unsupported Nvidia
-cards **before installation**, using a direct hardware-level test.
-
-The detection exploits a structural difference between the two families:
-
-- **Supported cards** (G80 / GeForce 8 and later) protect their extended CRTC registers
-  behind a lock. After locking CRTC 3Fh, a write to the extended offset register
-  (CRTC 3Bh) has no effect — the register is hardware-protected until unlocked.
-- **Unsupported cards** (pre-G80) have no such protection: CRTC 3Bh is freely readable
-  and writable at all times.
-
-The routine locks CRTC 3Fh, then attempts a non-destructive write (`XOR FFh`) to
-CRTC 3Bh and reads back the result:
-
-- Readback **unchanged** → register is protected → card **supported** → installation proceeds
-- Readback **changed** → register is writable → card **not supported** → original values
-  restored, installation refused
-
-In `/S` diagnostic mode the test is always run and its result displayed, even on
-unsupported cards, together with the full PCI information.
-
-### New: `/V` flag — force VSync off
-
-A new `/V` command-line argument toggles forced VSync-off mode. When active, the
-4F07h BL=80h handler skips the retrace wait loop and sets the display start address
-immediately. Useful on systems where the retrace wait causes timing problems.
-
-The VSync status is reported in `/S` output:
-- `Vsync status: Forced to off`
-- `Vsync status: Default`
-
-### Bugfix: write to interrupt vector table in VGA mode set handler
-
-In the `AH=00h` (Set VGA Mode) INT 10h handler, a segment register error caused
-every VGA mode set to write into the **interrupt vector table**.
-
-```asm
-; 0.10 — BUGGY: DS still points to segment 0000h (IVT) at this point
-push  BIOS_INTERRUPT_SEGMENT   ; pushes 0000h
-pop   ds                       ; DS = 0000h
-cmp   ds:[BIOS_OFFSET_VGA_VIDEO_MODE], VGA_MAX_VIDEO_MODE
-ja    vesa_mode_on
-and   ds:[status_flag_0_tsr], NOT NEWAX_FLAG_VESA_MODE_TSR
-;     ^^^ writes to 0000h:status_flag_0_tsr = interrupt vector table!
-```
-
-```asm
-; 0.11 — CORRECT: CS used for TSR data access
-and   cs:[status_flag_0_tsr], NOT NEWAX_FLAG_VESA_MODE_TSR
-pop   ds                       ; DS restored after use
-```
-
-Effect of the bug: on every VGA mode set, one byte of the interrupt vector table
-was cleared. Depending on the offset of `status_flag_0_tsr`, this could silently
-corrupt one of the low interrupt vectors, causing unpredictable system behavior.
-
-### Improved: diagnostic messages in `/S` output
-
-- `Original 4F06h VESA function` → **`Original Logical Scanline Length (4F06h)`**
-- `Original 4F07h VESA function` → **`Original Display Start Address/Panning (4F07h)`**
-
-### New: VRAM clear on mode set (4F02h)
-
-NEWAX now zeroes the visible VRAM when a VESA mode is opened without the
-no-clear flag (BX bit 15 = 0), replicating the behavior that a correct VBIOS
-should provide. Both banked and linear framebuffer modes are supported,
-including planar modes.
-
-The clear sequence:
-
-1. If the no-clear flag (BX bit 15) is set, the clear is skipped entirely.
-2. For linear modes: the mode is temporarily reopened in banked form to allow
-   bank-switched access, the clear is performed, then the mode is reopened in
-   linear form.
-3. The number of 64KB banks to clear equals `TotalMemory` from `VbeInfoBlock`;
-   for planar modes this is divided by 4 (one bank covers 4 planes).
-4. Each bank is selected via INT 10h 4F05h, then zeroed with `REP STOSD`.
-5. Bank 0 is restored on exit.
-
-### Code quality: symbolic constants in 4F05h handler
-
-The literal values `3h` and `2h` used in the 4F05h planar alignment check have been
-replaced with named constants `NEWAX_PLANAR_MODE` and `VGA_PLANER_PLANE_SHIFT`,
-consistent with the rest of the codebase.
+The changes of every version are listed in `CHANGELOG.TXT`.
 
 ---
 
@@ -235,7 +107,7 @@ The unlock key **2469FDB9h** is first documented publicly by the author of this 
 
 ---
 
-### Pre-G80 (RIVA TNT through GeForce 6 series)
+### Pre-G80 (RIVA TNT through GeForce 7 series)
 
 No lock/unlock sequence required. Extended registers are always accessible.
 
@@ -264,12 +136,17 @@ No lock/unlock sequence required. Extended registers are always accessible.
 Complete software implementation, no BIOS delegation:
 
 - All four sub-functions: set by pixels, get, set by bytes, get maximum
-- Planar, packed, and direct-color (16/32bpp) support
+- Planar, packed, and direct-color (15/16/24/32bpp) support
 - Correct pitch calculation using **CRTC 13h + Nvidia CRTC 3Bh**
+- Lengths are whole multiples of 8 pixels (16 pixels in planar modes). Requests are
+  rounded **up** to the next supported length, as the VBE specification requires;
+  the maximum (BL=03h) is rounded down and can always be set again with BL=00h
 - VRAM-safe validation: scanline rejected if insufficient memory for the current
-  vertical resolution
+  vertical resolution (the four planes are accounted for in planar modes)
 - Minimum scanline enforced: cannot be set below the mode's horizontal resolution
-- Support for extremely large horizontal resolutions (up to 524280px at 8bpp)
+- Maximum length: 65535 bytes per scan line (VBE 16-bit limit), 8191 bytes per plane
+  in planar modes
+- BL=01h and BL=03h never change the current scanline length
 
 ### 4F07h — Display Start Address / Panning
 
@@ -277,10 +154,10 @@ Complete implementation of all sub-functions:
 
 - **BL=00h** — set display start address
 - **BL=01h** — get display start address
-- **BL=02h** — set display start address, linear offset, pixel granularity
-- **BL=04h** — get display start address status
+- **BL=02h** — schedule display start (alternate): byte offset in ECX, no retrace wait
+- **BL=04h** — get scheduled display start status: CX=1 (the flip has taken place)
 - **BL=80h** — set display start address during retrace (fixes inverted retrace logic)
-- **BL=82h** — set display start address during retrace, linear offset, byte granularity
+- **BL=82h** — set display start during retrace (alternate): byte offset in ECX
 
 Computes the full **30-bit** start address using Nvidia extended registers (34h/35h)
 for bits 16–29. Supports smooth panning in all color depths. Optional forced
@@ -288,9 +165,15 @@ VSync-off via `/V` flag. Works reliably on all Kepler/Maxwell/Pascal GPUs.
 
 ### Additional Fixes
 
-- **4F05h** — fixes VRAM boundary checks for cards with >4MB VRAM
-- **4F01h** — correct page count for all memory models (planar ×4 correction)
-- **4F02h** — tracks memory model, scanline size and resolution; clears VRAM on mode set
+- **4F05h** — fixes VRAM boundary checks for cards with >4MB VRAM (a failure of the
+  VBIOS is turned into a success when the bank is inside the video memory)
+- **4F01h** — correct page count for the graphics memory models (planar ×4 correction);
+  text, CGA and Hercules modes are returned as the VBIOS made them
+- **4F02h** — tracks memory model, scanline size and resolution; clears the video pages
+  of the mode on mode set (the number of pages that 4F01h reports, at most 32, one with
+  `/1`), through the bank window, also when the mode is linear (a test made at
+  installation checks that the window works with a linear mode open; if not, the
+  mode is opened as banked, cleared and opened again as linear)
 - **VBE version override** — toggle VESA 2.0 / 3.0 reporting (`/2`)
 - **One-page mode** — forces NumberOfImagePages = 0 (`/1`)
 - **Forced VRAM size** — override VBE TotalMemory reporting (`/M`)
@@ -316,14 +199,16 @@ both at install time and on an already-installed TSR.
 
 ### /F Flag
 
-By default, NEWAX installs **only** when a primary Nvidia GPU is detected,
-the hardware compatibility check (`Detect_Supported_Nvidia`) passes, and VESA
-functions are confirmed broken. Use `/F` to bypass this check when:
+By default, NEWAX installs **only** when a primary Nvidia GPU is detected and the
+hardware compatibility check (`Detect_Supported_Nvidia`) passes. Use `/F` to bypass
+these checks when:
 
 - the GPU is Nvidia but detection fails (unusual PCI BIOS, OEM variant)
 - the GPU is not primary
-- 4F07h works correctly but other fixes (4F05h, 4F06h, 4F01h) are still needed
 - testing on a non-Nvidia system or emulator
+
+The test of the original 4F06h and 4F07h functions is only informational (it is shown by
+`/S`): its result never prevents the installation, with or without `/F`.
 
 ### /V Flag
 
@@ -334,18 +219,18 @@ on systems where the retrace loop causes issues. Can be toggled on an already-in
 
 Overrides the VRAM size reported by the VBIOS (`VbeInfoBlock.TotalMemory`).
 Useful when the BIOS reports an incorrect value. Accepts values in KB from
-256 to 262144 (256KB–256MB).
+256 to 262144 (256KB–256MB), rounded down to a multiple of 64KB.
 
 ---
 
 ## Compatibility
 
-### Supported hardware (NEWAX 0.12 beta)
+### Supported hardware (reports received with NEWAX 0.12 beta and earlier)
 
 | Card | PCI_ID | Rev | SUBSYS_ID | Notes | Submitter |
 | ---- | ------ | --- | --------- | ----- | --------- |
 | GeForce RTX 4060 Ti | 10DE:2803 | A1 | 10B0:F314 | 4F07h/4F06h broken in VBIOS | ockiller |
-| GeForce RTX A4000 (Ampere) | 10DE:24B0 | A1 | 103C:14AD | 4F07h/4F06h broken; /M:16384 | LSS10999 |
+| NVIDIA RTX A4000 (Ampere) | 10DE:24B0 | A1 | 103C:14AD | 4F07h/4F06h broken; /M:16384 | LSS10999 |
 | GeForce GTX 1050 | 10DE:1C81 | A1 | 1458:3766 | 4F07h broken in VBIOS | Marco Pistella |
 | GeForce GT 1030 | 10DE:1D01 | A1 | 1462:8C98 | 4F07h broken in VBIOS | Marco Pistella |
 | GeForce GTX 970 | 10DE:13C2 | A1 | 3842:2974 | 4F07h broken in VBIOS | RayeR |
@@ -378,22 +263,36 @@ Useful when the BIOS reports an incorrect value. Accepts values in KB from
 ## Building
 
 ```
-ASMC -bin NEWAX.ASM
+TASM NEWAX.ASM /m /w2
+TLINK NEWAX.OBJ /t
 ```
 
-Produces a flat binary. Rename the output to `NEWAX.COM`.
-Requires `CONST.INC` and `STRUCT.INC` in the same directory.
+`BUILD.BAT` runs both commands and removes the intermediate files.
+Produces `NEWAX.COM` (4476 bytes). Requires `CONST.INC` and `STRUCT.INC` in the same directory.
+Built with Borland TASM 4.1 and TLINK 7.1: no errors and no warnings at `/w2`. The `/m` switch
+makes TASM do as many passes as it needs to give every jump its shortest form. The `JUMPS`
+directive is only seen by TASM.
 
 ---
 
 ## Technical Notes
 
-- NEWAX identifies itself via INT 10h AX=4F17h BX='MP' (MPID mechanism)
-- All extended CRTC writes use the unlock sequence (CRTC 3Fh ← 57h)
+- NEWAX identifies itself via INT 10h AX=4F17h BX='MP' (MPID mechanism). The resident
+  copy answers AX=004Fh, ES=its segment and BX=its version signature (0013h in 0.13).
+  A copy with a different signature, including every NEWAX up to 0.12, which leaves BX
+  unchanged, is reported as "Another version of NEWAX is installed" and is left alone
+- All extended CRTC writes use the unlock sequence (CRTC 3Fh ← 57h); the registers are
+  left unlocked
+- CRTC registers are written with 16-bit OUT instructions (index in AL, data in AH)
 - Hardware compatibility verified at install time via 4F06h oracle test
-- All VESA functions validated against actual VRAM size
-- All calculations use 32-bit arithmetic to prevent overflow
-- TSR resident size: ~1.3KB
+- Scanline length, start address and page count are validated against the actual VRAM
+  size, using 32-bit arithmetic to prevent overflow
+- TSR resident size: 1472 bytes (92 paragraphs) including the PSP. The 256 bytes of the
+  mode information buffer used by 4F02h are not extra memory: they overlap the PSP
+  from offset 5Ch (FCB and command tail area) and the first bytes of the program,
+  which are only needed during installation. The state of the open mode (bank count,
+  display start, bytes per pixel) lives in the first bytes of the reserved area of that
+  buffer: a bank count of 0 means that no mode handled by NEWAX is open
 
 ---
 
