@@ -6,7 +6,7 @@ Version 0.13 (beta)
 
 Resident part: smaller
 
-  - Resident size 1472 bytes (92 paragraphs) instead of 2005 bytes
+  - Resident size 1472 bytes (92 paragraphs) instead of 2001 bytes
     (126 paragraphs), PSP included.
   - The buffer of the mode information used by 4F02h took 255 bytes of
     resident memory. It now overlaps the PSP from offset 5Ch (FCB and
@@ -196,7 +196,7 @@ Build
     errors or warnings. The structures are accessed as [di].ModeInfoBlock.Field
     and the segment override stays in front of the size (ds: word ptr [...]),
     TASM drops the overrides that are not needed.
-  - NEWAX.COM is 4476 bytes instead of 5720.
+  - NEWAX.COM is 4476 bytes instead of 5190.
   - STRUCT.INC: the reserved area of ModeInfoBlock is 190 bytes, which
     makes the structure 256 bytes long.
   - Constants that were not used were removed.
@@ -212,7 +212,7 @@ Documentation (README.md and NEWAX.TXT)
     specification (BL=02h and BL=82h take a byte offset; BL=04h returns
     CX=1); the maximum of 524280 pixels was wrong (65535 bytes).
   - The resident size is 1472 bytes (it was documented as 1.3 KB, and was
-    2005 bytes).
+    2001 bytes).
   - The extended CRTC registers are left unlocked (the notes said they
     were locked again).
   - The 4F17h answer is AX=004Fh, not 4F4Fh, and contains the version.
